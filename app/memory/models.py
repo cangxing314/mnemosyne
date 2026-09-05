@@ -25,7 +25,7 @@ class Memory(Base):
 
     __tablename__ = "memories"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(String(64), nullable=False)
     # 记忆四分类：episodic 事件 / semantic 语义 / preference 偏好 / relationship 关系
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
