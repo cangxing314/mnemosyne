@@ -32,3 +32,6 @@ data/reports/
 # OS
 Thumbs.db
 .DS_Store
+
+# 本地工作文档（方案修订、自省、学习笔记）——仅本地保留，不进面试展示仓库
+docs/
