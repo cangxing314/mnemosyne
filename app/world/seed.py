@@ -1,27 +1,37 @@
-"""种子数据（D2a —— 角色无关的占位版）。
+"""种子数据。
 
-角色定案后（D2b），只需要改这个文件里的内容：
-把占位物品换成真实世界观素材，schema 一行都不用动。
+seed() 只干一件事：往空库里放进"开局的世界"——
+  1 个演示玩家 + 1 条初始态度 + 3 件占位物品 + 1 个占位任务。
 
-运行（项目根目录下）：
-  .venv\\Scripts\\python.exe -m app.world.seed
+设计要点：
+  · seed 自己不开会话（依赖注入）：会话由调用方传入，
+    评测跑批（D8 沙盒 DB）时传临时库的 session，同一个 seed 两处可用
+  · 角色定案后（D2b）只改这个文件的内容，schema 与读取逻辑一行不动
+  · flush 拿自增 id：Relationship 的外键要用 player.id，
+    必须先让数据库执行 INSERT 生成 id（add 只是记账，flush 才发给库）
 """
 
 from sqlalchemy.orm import Session
-
+from sqlalchemy import delete
 from app.world.models import InventoryItem, Player, Quest, Relationship, get_engine
 
 
 def seed(session: Session) -> None:
-    # 1. 演示玩家
-    p = Player(name="旅行者demo")
-    session.add(p)
-    session.flush()  # 立即执行 INSERT，拿到自增的 p.id（后面外键要用）
+    # 0. 清空旧数据，让 seed 可重复执行（先子后父）
+    session.execute(delete(Relationship))  # 子：引用 players
+    session.execute(delete(InventoryItem))
+    session.execute(delete(Quest))
+    session.execute(delete(Player))  # 父：最后删
+
+    # 1. 演示玩家（占位名，角色定案后换）
+    player = Player(name="旅行者")
+    session.add(player)
+    session.flush()  # 立刻执行 INSERT，让 player.id 拿到自增值
 
     # 2. 初始态度：全 0（既无好感也无恶感）
-    session.add(Relationship(player_id=p.id, trust=0, affection=0))
+    session.add(Relationship(player_id=player.id, trust=0, affection=0))
 
-    # 3. 初始物品：都在 NPC 手里（角色未定，先用占位物品）
+    # 3. 初始物品：都在 NPC 手里（占位物品，D2b 替换）
     session.add_all(
         [
             InventoryItem(item_key="iron_dagger", item_name="铁匕首", holder="npc"),
@@ -30,7 +40,7 @@ def seed(session: Session) -> None:
         ]
     )
 
-    # 4. 目标任务：占位 quest，stage=0（无线索）
+    # 4. 占位任务：stage=0（无线索）
     session.add(
         Quest(quest_key="find_apprentice", title="寻找走失的学徒", stage=0, clues=[])
     )
