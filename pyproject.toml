@@ -6,10 +6,17 @@ authors = [
     { name = "cangxing314", email = "2625399797@qq.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "openai>=3.8.0",
+    "python-dotenv>=1.2.3",
+]
 
 [project.scripts]
 mnemosyne = "mnemosyne:main"
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]
