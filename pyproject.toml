@@ -1,0 +1,16 @@
+[project]
+name = "mnemosyne"
+version = "0.1.0"
+description = "Add your description here"
+authors = [
+    { name = "cangxing314", email = "2625399797@qq.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+mnemosyne = "mnemosyne:main"
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
