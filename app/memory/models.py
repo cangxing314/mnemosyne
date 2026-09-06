@@ -21,7 +21,22 @@ from app.world.models import Base
 
 
 class Memory(Base):
-    """一条关于玩家的长期记忆（保原文，晚过滤）。"""
+    """一条关于玩家的长期记忆（保原文，晚过滤）。
+
+    字段速查（忘了就来看）：
+      id            主键（数据库自增编号，永不改的锚）
+      user_id       记忆属于哪个玩家（检索时按它隔离，防止记忆串号）
+      kind          记忆类别：episodic 事件 / semantic 语义 / preference 偏好 / relationship 关系
+      key           归一化主题键（如 residence 住处）：同 key 新记忆触发旧记忆沉底
+      content_raw   记忆原文（不存摘要——论文实证原文版全指标胜出）
+      entities      关联实体列表（如 ["陈默", "铁匕首"]）
+      importance    重要度 1-10（检索排序的加权项）
+      source_turn   产生于第几轮对话（时间衰减的依据）
+      created_at    写入时间
+      version       同 key 的第几版（每次覆盖 +1）
+      is_active     是否生效（False = 已沉底，检索只取 True）
+      superseded_by 被哪条新记忆取代（版本链线索，未取代为 None）
+    """
 
     __tablename__ = "memories"
 
