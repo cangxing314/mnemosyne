@@ -48,7 +48,7 @@ def add_memory(
     return memory
 
 
-def find_active(session: Session, user_id: str, key: str) -> Memory | None:
+def find_active(session: Session, *, user_id: str, key: str) -> Memory | None:
     """查某玩家某 key 的当前生效记忆（没有则 None）。
 
     服务 D3d 消解：新记忆写入前，用它判断"同主题是否有旧版需要沉底"。
@@ -73,3 +73,26 @@ def list_active(session: Session, user_id: str) -> list[Memory]:
             Memory.is_active == True,  # noqa: E712
         )
     ).scalars().all()
+
+
+def supersede(session: Session, *, user_id: str, key: str,
+              content_raw: str, kind: str = "episodic",
+              importance: int = 5, source_turn: int = 0) -> Memory:
+    """版本沉底的核心函数：插入同 key 的新事实，旧记忆自动沉底。
+
+    流程：查旧的（find_active）→ 插新的（add_memory）→
+          旧.is_active=False + 旧.superseded_by=新.id + 新.version=旧.version+1 → commit。
+    版本递增靠最后一行：新建时 version 是模型默认 1，覆盖发生时改成旧版+1。
+    """
+    old = find_active(session, user_id=user_id, key=key)
+    new = add_memory(session, user_id=user_id, kind=kind, key=key,
+                     content_raw=content_raw, importance=importance,
+                     source_turn=source_turn)
+    if old is not None:
+        old.is_active = False
+        old.superseded_by = new.id
+        new.version = old.version + 1
+    session.commit()
+    return new
+
+

@@ -68,5 +68,5 @@ def retrieve(query: str, user_id: str, k: int = 5) -> list[Memory]:
 
     with Session(get_engine()) as session:
         return session.execute(
-            select(Memory).where(Memory.id.in_(id_list))
+            select(Memory).where(Memory.id.in_(id_list),Memory.is_active == True)
         ).scalars().all()
