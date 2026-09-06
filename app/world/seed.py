@@ -40,9 +40,9 @@ def seed(session: Session) -> None:
         ]
     )
 
-    # 4. 占位任务：stage=0（无线索）
+    # 4. 目标任务：stage=0（无线索）—— 找阿福（角色设定 v2）
     session.add(
-        Quest(quest_key="find_apprentice", title="寻找走失的学徒", stage=0, clues=[])
+        Quest(quest_key="find_apprentice", title="寻找阿福", stage=0, clues=[])
     )
 
     session.commit()
