@@ -167,19 +167,57 @@ def act(state: GraphState) -> dict:
     return {"tool_result": result, "turn": state["turn"] + 1}
 
 
-# TODO（D5-2b-2）: respond 节点 —— 按人设生成回复
-#   def respond(state: GraphState) -> dict:
-#       """按人设生成老陈的回复。"""
-#       raise NotImplementedError("D5-2b-2 实现")
+def respond(state: GraphState) -> dict:
+    """按人设生成老陈的最终回复（不带工具）。
+
+    tool_result 用 get 安全取：LLM 没调工具时这个键从没被填过，
+    state["tool_result"] 会 KeyError——GraphState 声明字段 ≠ 字段有值。
+    """
+    context = build_context(state)
+    tool_result = state.get("tool_result", "")
+    if tool_result:
+        context += "\n\n【工具返回】\n" + tool_result
+    user_content = context + "\n\n【玩家本轮的话】\n" + state["user_message"]
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT},
+        {"role": "user", "content": user_content}
+    ]
+    resp = client.chat.completions.create(model="deepseek-chat", messages=messages)
+    return {"npc_reply": resp.choices[0].message.content}
+
+# reflect 占位节点（D6 实现：对话后抽取新记忆写入记忆库）
+def reflect(state: GraphState) -> dict:
+    return {}
 
 
-# TODO（D6）: reflect 节点 —— 对话后反思抽取记忆
-#   def reflect(state: GraphState) -> dict:
-#       """对话后反思：抽取新记忆写入记忆库。"""
-#       raise NotImplementedError("D6 实现")
+def route_after_decide(state: GraphState) -> str:
+    """decide 之后的路口交警：有工具且没超预算 → act；否则 → respond。
+
+    turn < 3 是防死循环上限——LLM 最多查 3 次工具（prompt"回合预算"的代码落地）。
+    """
+    if state["tool_call"] and state["turn"] < 3:
+        return "act"
+    else:
+        return "respond"
 
 
-# TODO（D5-2c）: build_graph —— 串线（加节点/连边/条件路由/编译）
-#   def build_graph():
-#       """组装状态图：五节点 + 条件边 + ReAct 回环（turn 上限防死循环）。"""
-#       pass
+def build_graph():
+    """组装状态图：五节点 + 条件边 + ReAct 回环。
+
+    act → decide 的回环边是 ReAct 核心：执行完工具带着结果再决策一轮。
+    """
+    graph = StateGraph(GraphState)
+    graph.add_node("perceive", perceive)
+    graph.add_node("decide", decide)
+    graph.add_node("act", act)
+    graph.add_node("respond", respond)
+    graph.add_node("reflect", reflect)
+    graph.add_edge(START, "perceive")
+    graph.add_edge("perceive", "decide")
+    graph.add_conditional_edges("decide", route_after_decide,
+                                {"act": "act", "respond": "respond"})
+    graph.add_edge("act", "decide")
+    graph.add_edge("respond", "reflect")
+    graph.add_edge("reflect", END)
+    return graph.compile()
+
