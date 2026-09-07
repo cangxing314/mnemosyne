@@ -39,7 +39,8 @@ def make_tools(player_id: int) -> list:
 
     @tool
     def tool_recall_memory(user_text: str) -> str:
-        """检索关于当前玩家的长期记忆（玩家之前说过的话、偏好）。"""
+        """检索关于当前玩家的长期记忆（玩家之前说过的话、偏好）。
+        user_text 填玩家本轮的完整原话，原样传入。"""
         memories = retrieve(user_text, str(player_id), k=5)
         return json.dumps([{"key": m.key, "content": m.content_raw} for m in memories], ensure_ascii=False)
 

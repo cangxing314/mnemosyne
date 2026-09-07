@@ -1,30 +1,39 @@
-"""Agent 状态图（D5-2 —— 你亲手写版）。
+"""Agent 状态图（LangGraph 五节点状态机）。
 
-任务：把 5 个节点填成真实代码（D5-2a 先做 perceive，其余逐步来）。
-     这是你简历第一行"基于 LangGraph 搭建状态机"的代码本体。
-
-图的形状（v3.1 方案 4.2）：
+图的形状：
     START → perceive → decide ──调工具──▶ act ──结果回灌──▶ decide
                           └─直接回复─▶ respond ─▶ reflect → END
-    注意 act → decide 这条回环是 ReAct 核心；必须加循环上限防死循环。
+    act → decide 回环是 ReAct 核心；build_graph 里用 turn 计数防死循环。
 
-perceive 节点干的事（装配）：
-    把该给 LLM 看的东西凑齐——人设 prompt + 世界快照 + 玩家记忆 + 本轮相关 lore，
-    存进 state，decide 节点直接用。
+节点职责：
+    perceive 装配：世界快照 + 玩家记忆 + 本轮 lore → 转文本存 state
+    decide 决策：LLM 带工具说明书判断——调工具还是直接回复
+    act 行动：执行 LLM 选中的工具，结果回灌
+    respond 回复：按人设生成老陈的话
+    reflect 反思：对话后抽取新记忆（D6 实现）
 """
 
+import json
+import os
 from typing import TypedDict
 
+from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
-
-from app.agent.prompts import GOAL_PROMPT, SYSTEM_PROMPT, TOOL_RULES
-from app.memory.vectorstore import search_lore
-from app.world.state import get_world_state
-# 记忆面查需要 session——在 perceive 里自己开会话（工具同款：独立事务）
+from openai import OpenAI
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+from app.agent.prompts import GOAL_PROMPT, SYSTEM_PROMPT, TOOL_RULES
+from app.agent.tools import make_tools
 from app.memory.models import Memory
+from app.memory.vectorstore import search_lore
 from app.world.models import get_engine
+from app.world.state import get_world_state
+
+load_dotenv()
+
+# 开发大脑：DeepSeek（GLM-5.3 余额不足触发备胎预案，见自省文档坑 15）
+client = OpenAI(base_url="https://api.deepseek.com", api_key=os.getenv("DEEPSEEK_API_KEY"))
 
 
 class GraphState(TypedDict):
@@ -72,29 +81,105 @@ def perceive(state: GraphState) -> dict:
     }
 
 
-# TODO 2: decide 节点（D5-2b 再填，先留占位）
-#   def decide(state: GraphState) -> dict:
-#       """LLM 决策：调工具还是直接回复。"""
-#       raise NotImplementedError("D5-2b 实现")
+def build_context(state: GraphState) -> str:
+    """把 perceive 装配的三源拼成一段连贯文本（LLM 只读文本）。
+
+    职责分离：perceive 管取数据，build_context 管排版——
+    数据是公用的，排版是各节点的口味（respond 会排成另一种样子）。
+    """
+    world_snapshot = state["world_snapshot"]
+    quests_text = "、".join(
+        f"{q['title']}(stage {q['stage']})" for q in world_snapshot["quests"]
+    )
+    items_text = "、".join(
+        f"{i['item_name']}({i['holder']})" for i in world_snapshot["inventory"]
+    )
+    return f"""【世界状态】
+信任: {world_snapshot["trust"]} | 好感: {world_snapshot["affection"]}
+任务: {quests_text}
+物品: {items_text}
+
+【你对这个玩家的记忆】
+{state["memories_text"]}
+
+【本轮相关的镇上知识】
+{state["lore_text"]}"""
 
 
-# TODO 3: act 节点（D5-2b 再填，先留占位）
-#   def act(state: GraphState) -> dict:
-#       """执行 LLM 选中的工具。"""
-#       raise NotImplementedError("D5-2b 实现")
+def langchain_to_openai(t) -> dict:
+    """接口适配：LangChain 工具对象 → OpenAI tools 参数格式。
+
+    适配层的坑（9/7 实战）：LangChain 对"无参数工具"生成的 schema 是 type:null，
+    而 OpenAI 协议要求参数 schema 必须是 type:object（无参数就空对象）。
+    这里做了兼容：非 object 一律换成空对象 schema。
+    """
+    params = t.args
+    if params.get("type") != "object":
+        params = {"type": "object", "properties": {}}
+    return {
+        "type": "function",
+        "function": {
+            "name": t.name,
+            "description": t.description,
+            "parameters": params,
+        },
+    }
 
 
-# TODO 4: respond 节点（D5-2b 再填，先留占位）
+def decide(state: GraphState) -> dict:
+    """LLM 决策节点：调工具还是直接回复（ReAct 的"思考"）。
+
+    把三段 prompt 拼成 system 消息，上下文+玩家的话拼成 user 消息，
+    附上 6 个工具说明书发给 DeepSeek；有 tool_calls → 存 tool_call，
+    没有 → None（路由去 respond）。
+    """
+    tools_openai = [langchain_to_openai(t) for t in make_tools(state["player_id"])]
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT + "\n\n" + TOOL_RULES},
+        {"role": "user", "content": build_context(state) + "\n\n【玩家本轮的话】\n" + state["user_message"]},
+    ]
+    resp = client.chat.completions.create(model="deepseek-chat",
+                                          messages=messages, tools=tools_openai)
+    tc = resp.choices[0].message.tool_calls
+    if tc:
+        tool_call = {"name": tc[0].function.name,
+                     "args": json.loads(tc[0].function.arguments)}
+    else:
+        tool_call = None
+    return {"tool_call": tool_call}
+
+
+def act(state: GraphState) -> dict:
+    """行动节点：执行 LLM 选中的工具（ReAct 的"行动"）。
+
+    dict 推导建"名字→工具"通讯录，按 decide 存的名字找到工具执行，
+    结果回灌 tool_result；turn+1 供 build_graph 防死循环。
+
+    参数兜底（9/7 实战）：LLM 调 recall_memory 时偶发参数填空——记忆检索的
+    输入本来就该是玩家本轮原话，代码层自动补上。LLM 会犯的错，代码兜住。
+    """
+    tools = {t.name: t for t in make_tools(state["player_id"])}
+    tool_call = state["tool_call"]
+    args = tool_call["args"]
+    if tool_call["name"] == "tool_recall_memory" and not args.get("user_text"):
+        args = {"user_text": state["user_message"]}
+    result = tools[tool_call["name"]].invoke(args)
+    return {"tool_result": result, "turn": state["turn"] + 1}
+
+
+# TODO（D5-2b-2）: respond 节点 —— 按人设生成回复
 #   def respond(state: GraphState) -> dict:
 #       """按人设生成老陈的回复。"""
-#       raise NotImplementedError("D5-2b 实现")
+#       raise NotImplementedError("D5-2b-2 实现")
 
 
-# TODO 5: reflect 节点（D6 再填，先留占位）
+# TODO（D6）: reflect 节点 —— 对话后反思抽取记忆
 #   def reflect(state: GraphState) -> dict:
 #       """对话后反思：抽取新记忆写入记忆库。"""
 #       raise NotImplementedError("D6 实现")
 
 
-# 验证命令（项目根目录）：
-#   .venv\Scripts\python.exe -c "from app.agent.graph import GraphState, perceive; print('graph OK')"
+# TODO（D5-2c）: build_graph —— 串线（加节点/连边/条件路由/编译）
+#   def build_graph():
+#       """组装状态图：五节点 + 条件边 + ReAct 回环（turn 上限防死循环）。"""
+#       pass
