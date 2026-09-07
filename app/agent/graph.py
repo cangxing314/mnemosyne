@@ -48,6 +48,7 @@ class GraphState(TypedDict):
     player_id: int
     user_message: str
     turn: int
+    history: str
     world_snapshot: dict
     memories_text: str
     lore_text: str
@@ -94,7 +95,10 @@ def build_context(state: GraphState) -> str:
     items_text = "、".join(
         f"{i['item_name']}({i['holder']})" for i in world_snapshot["inventory"]
     )
-    return f"""【世界状态】
+    return f"""【最近的对话】
+{state.get("history", "")}
+
+【世界状态】
 信任: {world_snapshot["trust"]} | 好感: {world_snapshot["affection"]}
 任务: {quests_text}
 物品: {items_text}
@@ -161,8 +165,14 @@ def act(state: GraphState) -> dict:
     tools = {t.name: t for t in make_tools(state["player_id"])}
     tool_call = state["tool_call"]
     args = tool_call["args"]
+    # 参数兜底 1：LLM 调 recall_memory 偶发参数填空——记忆检索的输入
+    # 本来就该是玩家本轮原话，代码层自动补上。
     if tool_call["name"] == "tool_recall_memory" and not args.get("user_text"):
         args = {"user_text": state["user_message"]}
+    # 参数兜底 2：LLM 对检索工具习惯填 "query"（训练先验），
+    # 而我们的参数叫 user_text（代码命名不迁就 LLM）——适配层翻译。
+    if tool_call["name"] == "tool_search_lore" and "query" in args and "user_text" not in args:
+        args = {"user_text": args["query"]}
     result = tools[tool_call["name"]].invoke(args)
     return {"tool_result": result, "turn": state["turn"] + 1}
 
