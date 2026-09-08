@@ -23,6 +23,7 @@ def main() -> None:
           "\n（铺子炉边挂着一副小号皮护手，墙上刻着几个歪扭的字。）")
 
     history: list[str] = []   # 最近对话（治"失忆"：每轮带上，最多留最近 8 条）
+    turn_count = 0            # 对话轮次（一问一答算一轮，日志和记忆的 source_turn 用它）
 
     while True:
         user_message = input("你：").strip()
@@ -34,13 +35,14 @@ def main() -> None:
         result = app.invoke({
             "player_id": player_id,
             "user_message": user_message,
-            "turn": 0,
+            "turn": turn_count,
             "history": "\n".join(history[-8:]),
         })
         npc_reply = result.get("npc_reply", "（老陈没说话）")
         print(f"\n老陈：{npc_reply}\n")
         history.append(f"玩家：{user_message}")
         history.append(f"老陈：{npc_reply}")
+        turn_count += 1
 
 
 if __name__ == "__main__":

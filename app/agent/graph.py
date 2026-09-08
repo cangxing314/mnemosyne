@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from app.agent.prompts import GOAL_PROMPT, REFLECT_PROMPT, SYSTEM_PROMPT, TOOL_RULES
 from app.agent.rules import judge_relationship_change
 from app.agent.tools import make_tools
+from app.agent.trace import log_turn
 from app.memory.models import Memory
 from app.memory.store import supersede
 from app.memory.vectorstore import index_memory, search_lore
@@ -229,6 +230,18 @@ def reflect(state: GraphState) -> dict:
     delta, reason = judge_relationship_change(state["user_message"])
     if delta != 0:
         update_relationship(state["player_id"], delta, reason)
+
+    # 运行痕迹：把这轮发生了什么记进日志（评测的"眼睛"——只记录不改业务）
+    log_turn(
+        player_id=state["player_id"],
+        turn=state["turn"],
+        user_message=state["user_message"],
+        npc_reply=state.get("npc_reply", ""),
+        tool_name=state["tool_call"]["name"] if state.get("tool_call") else None,
+        facts=facts,
+        trust_delta=delta,
+        reason=reason if delta != 0 else None,
+    )
 
     return {}
 

@@ -84,7 +84,18 @@ class Quest(Base):
     )
 
 
-# 数据库文件路径。data/ 已被 .gitignore 忽略，不会进 git。
+class TurnLog(Base):
+    __tablename__ = "turn_log"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    player_id: Mapped[int] = mapped_column(Integer, ForeignKey("players.id"))
+    turn: Mapped[int] = mapped_column(Integer, nullable=False)
+    user_message: Mapped[str] = mapped_column(String(1024), nullable=False)
+    npc_reply: Mapped[str] = mapped_column(String(1024), nullable=False)
+    tool_name: Mapped[str] = mapped_column(String(64), nullable=True)
+    facts: Mapped[list[str]] = mapped_column(JSON, default=list)
+    trust_delta: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 DB_PATH = "data/world.db"
 
 
