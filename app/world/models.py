@@ -92,11 +92,19 @@ class TurnLog(Base):
     user_message: Mapped[str] = mapped_column(String(1024), nullable=False)
     npc_reply: Mapped[str] = mapped_column(String(1024), nullable=False)
     tool_name: Mapped[str] = mapped_column(String(64), nullable=True)
-    facts: Mapped[list[str]] = mapped_column(JSON, default=list)
+    facts: Mapped[list[dict]] = mapped_column(JSON, default=list)
     trust_delta: Mapped[int] = mapped_column(Integer, nullable=False)
     reason: Mapped[str] = mapped_column(String(128), nullable=True)
+    # 三列（9/8 外部评审加）：D9 报告的成本/延迟、D11 sweep 跨模型对比的数据来源
+    model: Mapped[str] = mapped_column(String(64), nullable=True)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=True)
+    tokens: Mapped[int] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
-DB_PATH = "data/world.db"
+
+
+# 数据库文件路径。沙盒评测靠换这个环境变量指向每场景自己的 DB 文件（评审🔴1）。
+import os
+DB_PATH = os.getenv("MNEMOSYNE_DB", "data/world.db")
 
 
 def get_engine():

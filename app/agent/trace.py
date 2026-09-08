@@ -14,15 +14,19 @@ from app.world.models import TurnLog, get_engine
 
 def log_turn(player_id: int, turn: int, user_message: str, npc_reply: str,
              tool_name: str | None = None, facts: list = [],
-             trust_delta: int = 0, reason: str | None = None) -> None:
+             trust_delta: int = 0, reason: str | None = None,
+             model: str | None = None, latency_ms: int | None = None,
+             tokens: int | None = None) -> None:
     """把一轮对话的关键信息写进 turn_log 表（纯追加，不查不改——流水账）。
 
     facts 直接传 list（表里是 JSON 列，SQLAlchemy 自动序列化）。
     各参数带默认值：没调工具/信任没变时可以不传，调用简单。
+    model/latency_ms/tokens 供 D9 报告与 D11 sweep 取数（D8 runner 会传）。
     """
     with Session(get_engine()) as session:
         session.add(TurnLog(player_id=player_id, turn=turn,
                             user_message=user_message, npc_reply=npc_reply,
                             tool_name=tool_name, facts=facts,
-                            trust_delta=trust_delta, reason=reason))
+                            trust_delta=trust_delta, reason=reason,
+                            model=model, latency_ms=latency_ms, tokens=tokens))
         session.commit()

@@ -20,7 +20,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-
+from datetime import datetime
 from app.memory.models import Memory
 from app.persona.lore import LORE
 from app.world.models import get_engine
@@ -60,24 +60,46 @@ def index_memory(mem: Memory) -> None:
     )
 
 
-def retrieve(query: str, user_id: str, k: int = 5) -> list[Memory]:
-    """按语义找该玩家最相关的 k 条记忆，返回 Memory 对象列表。
+def retrieve(query: str, user_id: str, k: int = 5,
+             time_decay: bool = True, importance: bool = True) -> list[Memory]:
+    """按语义找该玩家最相关的 k 条记忆（方案 5.3：相似度 × 时间衰减 × 重要性加权）。
 
-    流程：玩家的话转向量 → Chroma 找语义相近的编号 → 回 SQLite 按编号取全文。
+    流程：多捞 3 倍候选 → 三个因子相乘重排 → 取 top-k。
+    time_decay / importance 是消融开关（D11：关掉某因子看通过率变化）。
     """
     col = get_collection()
     result = col.query(
-        query_embeddings=[get_embedding(query)],   # 按这个向量找相似的
-        n_results=k,                               # 返回最像的 k 条
-        where={"user_id": user_id},                # 只在该玩家的记忆里找
+        query_embeddings=[get_embedding(query)],
+        n_results=k * 3,                          # 多捞候选，重排后再选 top-k
+        where={"user_id": user_id},
     )
-    id_strs = result["ids"][0]                    # ["3", "7"] —— 字符串编号
-    id_list = [int(s) for s in id_strs]           # [3, 7] —— 转回整数
+    # Chroma 的 distances 是"距离"（越小越像），和 ids 一一对应 → 转成相似度
+    distances = result["distances"][0]
+    sim_map = {}
+    for id_str, dist in zip(result["ids"][0], distances):
+        sim_map[int(id_str)] = 1.0 / (1.0 + dist)   # 距离 0.21 → 相似度 0.83
 
     with Session(get_engine()) as session:
-        return session.execute(
-            select(Memory).where(Memory.id.in_(id_list), Memory.is_active == True)
+        memories = session.execute(
+            select(Memory).where(Memory.id.in_(sim_map.keys()), Memory.is_active == True)
         ).scalars().all()
+
+    def score_memory(mem: Memory) -> float:
+        """综合分 = 语义相似度 × 时间衰减 × 重要性（消融开关可关因子）。"""
+        sim = sim_map.get(mem.id, 0.0)
+        if time_decay:
+            age_hours = (datetime.now() - mem.created_at).total_seconds() / 3600
+            decay = 0.5 ** (age_hours / 168)     # 7 天半衰期：过 7 天权重减半
+        else:
+            decay = 1.0
+        if importance:
+            imp = mem.importance / 10             # 1-10 归一化到 0.1-1
+        else:
+            imp = 1.0
+        return sim * decay * imp
+
+    scored = sorted(memories, key=score_memory, reverse=True)
+    return scored[:k]
 
 
 # ══════════ lore 检索（第二个 collection）══════════

@@ -213,6 +213,11 @@ def reflect(state: GraphState) -> dict:
     messages = [{"role": "system", "content": filled_prompt}]
     resp = client.chat.completions.create(model="deepseek-chat", messages=messages)
     text = resp.choices[0].message.content
+    text = text.strip()
+    if text.startswith("```"):
+        lines = text.split("\n")
+        text = "\n".join(lines[1:-1]).strip()   # 去掉首行 ```json 和末行 ```
+
     try:
         facts = json.loads(text)
     except json.JSONDecodeError:
