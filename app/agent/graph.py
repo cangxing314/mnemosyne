@@ -24,12 +24,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agent.prompts import GOAL_PROMPT, REFLECT_PROMPT, SYSTEM_PROMPT, TOOL_RULES
+from app.agent.rules import judge_relationship_change
 from app.agent.tools import make_tools
 from app.memory.models import Memory
 from app.memory.store import supersede
 from app.memory.vectorstore import index_memory, search_lore
 from app.world.models import get_engine
-from app.world.state import get_world_state
+from app.world.state import get_world_state, update_relationship
 
 load_dotenv()
 
@@ -222,6 +223,13 @@ def reflect(state: GraphState) -> dict:
                                 content_raw=f["content_raw"], kind=f["kind"],
                                 source_turn=state["turn"])
             index_memory(new_mem)
+
+    # 规则引擎：玩家的行为 → 信任值自动调整（红线 2 闭环）。
+    # 写死的规则表保证确定性——评测断言"说线索 trust 必 +2"可精确复现。
+    delta, reason = judge_relationship_change(state["user_message"])
+    if delta != 0:
+        update_relationship(state["player_id"], delta, reason)
+
     return {}
 
 
