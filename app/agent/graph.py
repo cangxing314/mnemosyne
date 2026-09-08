@@ -23,10 +23,11 @@ from openai import OpenAI
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.agent.prompts import GOAL_PROMPT, SYSTEM_PROMPT, TOOL_RULES
+from app.agent.prompts import GOAL_PROMPT, REFLECT_PROMPT, SYSTEM_PROMPT, TOOL_RULES
 from app.agent.tools import make_tools
 from app.memory.models import Memory
-from app.memory.vectorstore import search_lore
+from app.memory.store import supersede
+from app.memory.vectorstore import index_memory, search_lore
 from app.world.models import get_engine
 from app.world.state import get_world_state
 
@@ -197,6 +198,30 @@ def respond(state: GraphState) -> dict:
 
 # reflect 占位节点（D6 实现：对话后抽取新记忆写入记忆库）
 def reflect(state: GraphState) -> dict:
+    """反思节点：从本轮对话抽取值得记的事实，写进长期记忆。
+
+    流程：拼本轮对话 → REFLECT_PROMPT 让 LLM 抽事实（JSON 数组）→
+    逐条 supersede 写库（同 key 旧版自动沉底）+ index_memory 建向量。
+    用 supersede 不用 add_memory：玩家改口（换名字）时记忆永远是最新一版。
+    """
+    dialogue = "玩家:" + state["user_message"] + "\n老陈:" + state.get("npc_reply", "")
+    # 用 replace 不用 format：REFLECT_PROMPT 里 JSON 示例的花括号会被 format
+    # 当成占位符（KeyError）——字面花括号与 format 天生冲突
+    filled_prompt = REFLECT_PROMPT.replace("{dialogue}", dialogue)
+    messages = [{"role": "system", "content": filled_prompt}]
+    resp = client.chat.completions.create(model="deepseek-chat", messages=messages)
+    text = resp.choices[0].message.content
+    try:
+        facts = json.loads(text)
+    except json.JSONDecodeError:
+        print("reflect 抽取解析失败，跳过本轮（LLM 输出非 JSON）")
+        return {}
+    with Session(get_engine()) as session:
+        for f in facts:
+            new_mem = supersede(session, user_id=str(state["player_id"]), key=f["key"],
+                                content_raw=f["content_raw"], kind=f["kind"],
+                                source_turn=state["turn"])
+            index_memory(new_mem)
     return {}
 
 
