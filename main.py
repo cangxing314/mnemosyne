@@ -19,7 +19,8 @@ def main() -> None:
     player_id = get_or_create_player("旅行者")
 
     app = build_graph()
-    print("\n你来到铁溪镇，铁匠铺门口站着个中年男人。")
+    print("\n你来到铁溪镇，铁匠铺门口站着个中年男人。"
+          "\n（铺子炉边挂着一副小号皮护手，墙上刻着几个歪扭的字。）")
 
     history: list[str] = []   # 最近对话（治"失忆"：每轮带上，最多留最近 8 条）
 

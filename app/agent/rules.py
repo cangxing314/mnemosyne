@@ -30,8 +30,3 @@ def judge_relationship_change(user_text: str):
         if any(p in user_text for p in patterns):
             return delta, reason
     return 0, None
-def judge_relationship_change(user_text: str):
-    for patterns, delta, reason in TRUST_RULES:
-        if any(p in user_text for p in patterns):
-            return delta, reason
-    return 0, None
