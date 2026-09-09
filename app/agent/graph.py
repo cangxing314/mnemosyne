@@ -12,11 +12,11 @@
     respond 回复：按人设生成老陈的话
     reflect 反思：对话后抽取新记忆（D6 实现）
 """
-
+import sqlite3
 import json
 import os
 from typing import TypedDict
-
+from langgraph.checkpoint.sqlite import SqliteSaver
 from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
 from openai import OpenAI
@@ -280,5 +280,13 @@ def build_graph():
     graph.add_edge("act", "decide")
     graph.add_edge("respond", "reflect")
     graph.add_edge("reflect", END)
-    return graph.compile()
-
+    conn = sqlite3.connect("data/checkpoints.db", check_same_thread=False)
+    saver = SqliteSaver(conn)
+    return graph.compile(checkpointer=saver)
+# ① 打开一个到 checkpoints.db 文件的"连接"（conn = connection）。
+#    这个文件是存档库。check_same_thread=False = 允许不同线程共用这个连接
+#    （Web 服务里每个请求在独立线程跑，不加这句多请求会炸）
+# ② 把"连接"包一层，变成 LangGraph 认识的"存档器"——
+#    存档器知道怎么把 state 写进这个库、怎么读出来
+# ③ 编译图时把存档器挂上——从这一刻起，图每跑一轮，
+#    state 自动被 saver 存进 checkpoints.db
