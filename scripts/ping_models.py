@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 # 读取项目根目录的 .env 文件
-load_dotenv()
+load_dotenv(override=True)
 
 PROVIDERS = [
     {

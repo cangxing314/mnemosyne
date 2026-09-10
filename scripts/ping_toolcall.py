@@ -12,7 +12,7 @@ import os
 from dotenv import load_dotenv
 from openai import OpenAI
 
-load_dotenv()
+load_dotenv(override=True)
 
 # 一个最简单的工具定义：无参数的世界状态查询
 TOOLS = [

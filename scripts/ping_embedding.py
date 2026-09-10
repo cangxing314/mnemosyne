@@ -3,7 +3,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 # 读取项目根目录的 .env 文件
-load_dotenv()
+load_dotenv(override=True)
 client = OpenAI(
     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",   # DashScope 的 OpenAI 兼容入口
     api_key=os.getenv("DASHSCOPE_API_KEY"),

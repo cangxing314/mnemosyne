@@ -18,6 +18,8 @@ data/*.sqlite
 data/*.sqlite3
 data/chroma/
 data/reports/
+# 评测沙盒：每个场景一份 DB 副本（跑批自动生成，绝不入库）
+data/sandbox/
 
 # Environment variables
 .env

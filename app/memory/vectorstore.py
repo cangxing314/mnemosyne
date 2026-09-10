@@ -25,7 +25,8 @@ from app.memory.models import Memory
 from app.persona.lore import LORE
 from app.world.models import get_engine
 
-load_dotenv()
+# override=True：以项目根目录的 .env 为准，防系统残留旧环境变量（同 graph.py 踩坑记录）
+load_dotenv(override=True)
 
 
 def get_embedding(text: str) -> list[float]:

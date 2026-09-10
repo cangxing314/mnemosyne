@@ -34,7 +34,10 @@ from app.memory.vectorstore import index_memory, search_lore
 from app.world.models import get_engine
 from app.world.state import get_world_state, update_relationship
 
-load_dotenv()
+# override=True：以项目根目录的 .env 为准，防止系统里残留的旧环境变量
+# （踩坑记录 2026-09-10：系统 Machine 作用域留了个失效的 DEEPSEEK_API_KEY，
+#  默认的 load_dotenv() 不覆盖已存在的环境变量 → 坏 key 压住 .env 的好 key → 401）
+load_dotenv(override=True)
 
 # 开发大脑：DeepSeek（GLM-5.3 余额不足触发备胎预案，见自省文档坑 15）
 client = OpenAI(base_url="https://api.deepseek.com", api_key=os.getenv("DEEPSEEK_API_KEY"))
