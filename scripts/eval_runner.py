@@ -252,7 +252,9 @@ def main():
             fn = scene["assert_"]
             ok, detail = fn(scene)
         except Exception as e:
-            ok, detail = False, f"执行异常：{type(e).__name__}: {e}"
+            # pydantic 校验失败是多行输出，压成一行才能进单行报告
+            msg = " ".join(str(e).split())
+            ok, detail = False, f"执行异常：{type(e).__name__}: {msg[:160]}"
         mark = "PASS" if ok else "FAIL"
         print(f"[{mark}] {scene['id']} {scene['name']}：{detail}")
         passed += 1 if ok else 0
