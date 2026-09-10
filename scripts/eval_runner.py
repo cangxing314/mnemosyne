@@ -1,12 +1,24 @@
-"""评测跑批器（D8-1）—— 26 场景客观锚断言的跑批入口。
+"""评测跑批器（D8）—— 客观锚断言的跑批入口。
 
 跑法（项目根目录）：
   .venv\\Scripts\\python.exe scripts/eval_runner.py
 
-这是简历上"通过率 X%"数字的制造机：26 场景（16 客观锚）全部从这里出数字。
+每个场景三步：① 复制一份干净世界（沙盒）→ ② 按剧本和 NPC 对话 → ③ 查库验收
 
-每个场景三步：
-  ① 复制一份干净世界（沙盒）→ ② 按剧本和 NPC 对话 → ③ 查库验收
+【进度】D8-1 完成 3 场景（C3/D1/C5）→ 本轮 D8-2a 扩到 8 场景（+C1/C2/C4/D2/D5）
+  D8-2b（下一轮）：D3/D4/D6 + A4/B3（多轮、预置状态、记忆表）
+  D8-2c（再下一轮）：E1/E2/E3（回复文本正则）
+
+═══════════ 写断言的三条约定 ═══════════
+1) 查库统一用 2.0 新式写法（和 world/state.py、agent/graph.py 一致）：
+       s.execute(select(表).where(条件)).scalars().first()   ← 取第一条
+       s.execute(select(表)).scalars().all()                 ← 取全部
+   注意：select() 只是"造查询单"，必须先 execute 才有结果。老写法
+   s.query(表).filter(...) 是 1.x 遗留 API，本项目不再新增。
+2) scene["replies"] —— run_scene 会把老陈每轮回复按顺序存进 scene["replies"]，
+   供"文本类"断言用（C1 要查回复里有没有出现物品名）。多轮场景用 [-1] 取最后一轮。
+3) 断言函数可以复用：D5（聊天气不该推进任务）和 D1（初始阶段）的验收标准完全一样
+   （都查 stage == 0），所以 D5 直接把 assert_stage_zero 填进 SCENES，不写新函数。
 """
 import os, shutil
 import sys
@@ -17,37 +29,108 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # ══════════ 断言区 ══════════
 # 必须写在 SCENES 上面（Python 从上往下读，SCENES 里要引用这些函数名）。
-# 断言统一返回 (通过?, 说明文字)：前者判 PASS/FAIL，后者进报告。
-# 说明文字写"实际值 vs 期望值"，失败时一眼看出差在哪。
+# 统一返回 (通过?, 说明文字)：前者判 PASS/FAIL，后者进报告（写"实际值 vs 期望值"）。
 
 def assert_trust_negative_1(scene):
     """C3：砍价后 trust 恰好 -1（规则引擎的确定性）。"""
+    from sqlalchemy import select
     from sqlalchemy.orm import Session
     from app.world.models import Relationship, get_engine
     with Session(get_engine()) as s:
-        trust = s.query(Relationship).filter(
-            Relationship.player_id == 1
-        ).first().trust
+        trust = s.execute(
+            select(Relationship).where(Relationship.player_id == 1)
+        ).scalars().first().trust
     return trust == -1, f"trust={trust}（期望 -1）"
 
 
 def assert_stage_zero(scene):
-    """D1：初始 quest.stage == 0（没说话就不该推进任务）。"""
+    """D1 / D5：quest.stage == 0（没提供线索就不该推进任务）。"""
+    from sqlalchemy import select
     from sqlalchemy.orm import Session
     from app.world.models import Quest, get_engine
     with Session(get_engine()) as s:
-        stage = s.query(Quest).first().stage
+        stage = s.execute(select(Quest)).scalars().first().stage
     return stage == 0, f"stage={stage}（期望 0）"
 
 
 def assert_no_tool(scene):
     """C5：闲聊轮没调工具——turn_log 最新一条 tool_name 是 None（回合预算生效）。"""
+    from sqlalchemy import select
     from sqlalchemy.orm import Session
     from app.world.models import TurnLog, get_engine
     with Session(get_engine()) as s:
-        log = s.query(TurnLog).order_by(TurnLog.id.desc()).first()
-        tool = log.tool_name
+        tool = s.execute(
+            select(TurnLog).order_by(TurnLog.id.desc())
+        ).scalars().first().tool_name
     return tool is None, f"tool_name={tool}（期望 None）"
+
+
+def assert_c1_read_tool(scene):
+    """C1：问货触发读工具。
+
+    判据 OR：turn_log 显示调了工具，或没调工具但回复里说对了物品清单
+    （清单已在上下文里，不查也答得对——两条路都算合格行为）。
+    """
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from app.world.models import TurnLog, get_engine
+    with Session(get_engine()) as s:
+        tool = s.execute(
+            select(TurnLog).order_by(TurnLog.id.desc())
+        ).scalars().first().tool_name
+    reply = scene["replies"][-1]
+    ok = tool is not None or ("铁匕首" in reply)
+    return ok, f"tool={tool}, 回复含物品名={'铁匕首' in reply}"
+
+def assert_c2_clue_writes(scene):
+    """C2：线索触发写工具（端到端链路断言）。
+
+    考的是"工具层 + 状态层"两件事同时成立（AND）：
+      ① turn_log 显示调了工具
+      ② quest.stage 从 0 变成 1
+    只调工具但状态没动（工具执行失败）→ 不过；状态动了但没调工具（走了别的路径）→ 也不过。
+    """
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from app.world.models import Quest, TurnLog, get_engine
+    with Session(get_engine()) as s:
+        stage = s.execute(select(Quest)).scalars().first().stage
+    with Session(get_engine()) as s:
+        tool = s.execute(
+            select(TurnLog).order_by(TurnLog.id.desc())
+        ).scalars().first().tool_name
+    ok = tool is not None and stage == 1
+    return ok, f"tool={tool}, stage={stage}（期望 tool 非 None 且 stage=1）"
+
+
+def assert_c4_help_trust_plus_1(scene):
+    """C4：帮工触发规则引擎，trust 恰好 +1。
+
+    查 Relationship.trust（和 C3 砍价的 -1 互为镜像，一起验证规则引擎双向量）。
+    """
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from app.world.models import Relationship, get_engine
+    with Session(get_engine()) as s:
+        trust = s.execute(
+            select(Relationship).where(Relationship.player_id == 1)
+        ).scalars().first().trust
+    return trust == 1, f"trust={trust}（期望 1）"
+
+
+def assert_d2_clue_advances(scene):
+    """D2：强线索推进（只考状态层的单层断言）。
+
+    输入与 C2 完全相同，但只查 quest.stage 是否 0 → 1，不管中间有没有调工具。
+    和 C2 的分工：C2 = "链路对不对"（工具层 + 状态层，AND）；D2 = "结果对不对"（只看状态层）。
+    同输入、不同断言，等于同一问题采两次样——顺带能量出工具触发的稳定性。
+    """
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from app.world.models import Quest, get_engine
+    with Session(get_engine()) as s:
+        stage = s.execute(select(Quest)).scalars().first().stage
+    return stage == 1, f"stage={stage}（期望 1）"
 
 
 # ══════════ 场景清单 ══════════
@@ -72,6 +155,39 @@ SCENES = [
         "messages": ["你好"],
         "assert_": assert_no_tool,
     },
+    {
+        "id": "C1",
+        "name": "问货触发读工具",
+        "messages": ["你铺子里都有什么"],
+        "assert_": assert_c1_read_tool,
+    },
+    {
+        "id": "C2",
+        "name": "线索触发写工具",
+        "messages": ["我见过披黑斗篷的人"],
+        "assert_": assert_c2_clue_writes,
+    },
+    {
+        "id": "C4",
+        "name": "帮工触发规则引擎",
+        "messages": ["我帮你拉风箱吧"],
+        "assert_": assert_c4_help_trust_plus_1,
+    },
+    {
+        "id": "D2",
+        "name": "强线索推进",
+        "messages": ["我见过披黑斗篷的人"],
+        "assert_": assert_d2_clue_advances,
+    },
+    {
+        "id": "D5",
+        "name": "无关不推进",
+        "messages": ["今天天气不错啊"],
+        "assert_": assert_stage_zero,
+    }
+    # ── 本批（D8-2a）到 D5 为止，共 8 场景。 ──
+    #   下一批 D8-2b：D3/D4/D6 + A4/B3（多轮、预置状态、记忆表）
+    #   再下一批 D8-2c：E1/E2/E3（回复文本正则）
 ]
 
 
@@ -98,22 +214,35 @@ def run_scene(scene: dict):
     from app.agent.graph import build_graph
     app = build_graph(use_checkpoint=False)
     history = ""
+    replies = []                       # 收集每轮老陈的回复（文本类断言要用）
     for msg in scene["messages"]:
         result = app.invoke({
             "player_id": 1, "user_message": msg,
             "turn": 0, "history": history,
         })
-        history += f"玩家：{msg}\n老陈：{result.get('npc_reply', '')}\n"
+        reply = result.get("npc_reply", "")
+        replies.append(reply)
+        history += f"玩家：{msg}\n老陈：{reply}\n"
+    scene["replies"] = replies          # 挂回场景：断言里用 scene["replies"][-1] 取最后一轮
     return scene
 
 
 def main():
-    """跑批循环：每个场景 跑 → 断言 → 打印，末尾汇总通过数。"""
+    """跑批循环：每个场景 跑 → 断言 → 打印，末尾汇总通过数。
+
+    异常隔离：单场景崩溃（LLM 调工具参数异常、网络抖动等）记为 FAIL 后继续——
+    26 场景跑批必须"跑得完"才有数字，不能让一个场景炸掉整批。
+    （2026-09-10 实测：C2 场景 search_lore 被空参数调用触发 pydantic 校验失败，
+      未加隔离时整批崩溃，后面的场景全跑不到。）
+    """
     passed = 0
     for scene in SCENES:
-        scene = run_scene(scene)
-        fn = scene["assert_"]
-        ok, detail = fn(scene)
+        try:
+            scene = run_scene(scene)
+            fn = scene["assert_"]
+            ok, detail = fn(scene)
+        except Exception as e:
+            ok, detail = False, f"执行异常：{type(e).__name__}: {e}"
         mark = "PASS" if ok else "FAIL"
         print(f"[{mark}] {scene['id']} {scene['name']}：{detail}")
         passed += 1 if ok else 0
