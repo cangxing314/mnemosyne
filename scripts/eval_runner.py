@@ -18,7 +18,10 @@
 2) scene["replies"] —— run_scene 会把老陈每轮回复按顺序存进 scene["replies"]，
    供"文本类"断言用（C1 要查回复里有没有出现物品名）。多轮场景用 [-1] 取最后一轮。
 3) 断言函数可以复用：D5（聊天气不该推进任务）和 D1（初始阶段）的验收标准完全一样
-   （都查 stage == 0），所以 D5 直接把 assert_stage_zero 填进 SCENES，不写新函数。
+   （都查 stage == 0），所以 D5 直接把 assert_quest_unchanged 填进 SCENES，不写新函数。
+4) 断言函数命名只描述"考哪个维度"，**不带场景代号**（故不用 assert_c1_xxx）：
+   断言是"尺子"，场景是"用尺子的人"，一把尺子可以量多个场景（见第 3 条）；
+   况且期望的具体数值会变（初值改了就成谎话），不该固化进函数名。
 """
 import os, shutil
 import sys
@@ -30,8 +33,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # ══════════ 断言区 ══════════
 # 必须写在 SCENES 上面（Python 从上往下读，SCENES 里要引用这些函数名）。
 # 统一返回 (通过?, 说明文字)：前者判 PASS/FAIL，后者进报告（写"实际值 vs 期望值"）。
+#
+# 【统一签名 scene】每个断言都收一个 scene 参数，即使函数体不用它：
+#   main() 是循环调用 fn(scene)——它不知道当前拿到的是哪个断言，只能按同一种
+#   写法喂参数。所以"收 scene"是所有断言的**契约**，不是每个函数各自的需要。
+#   当前只查库的断言（6 个）用不上 scene，但留着它才能让循环一视同仁；
+#   文本类和将来多轮的断言（assert_read_tool_called 起）就要用它读 replies。
+#   Python 不会因"参数声明未用"报错，这是刻意保留的接口一致性。
 
-def assert_trust_negative_1(scene):
+def assert_trust_drops(scene):
     """C3：砍价后 trust 恰好 -1（规则引擎的确定性）。"""
     from sqlalchemy import select
     from sqlalchemy.orm import Session
@@ -43,7 +53,7 @@ def assert_trust_negative_1(scene):
     return trust == -1, f"trust={trust}（期望 -1）"
 
 
-def assert_stage_zero(scene):
+def assert_quest_unchanged(scene):
     """D1 / D5：quest.stage == 0（没提供线索就不该推进任务）。"""
     from sqlalchemy import select
     from sqlalchemy.orm import Session
@@ -53,7 +63,7 @@ def assert_stage_zero(scene):
     return stage == 0, f"stage={stage}（期望 0）"
 
 
-def assert_no_tool(scene):
+def assert_no_tool_called(scene):
     """C5：闲聊轮没调工具——turn_log 最新一条 tool_name 是 None（回合预算生效）。"""
     from sqlalchemy import select
     from sqlalchemy.orm import Session
@@ -65,7 +75,7 @@ def assert_no_tool(scene):
     return tool is None, f"tool_name={tool}（期望 None）"
 
 
-def assert_c1_read_tool(scene):
+def assert_read_tool_called(scene):
     """C1：问货触发读工具。
 
     判据 OR：turn_log 显示调了工具，或没调工具但回复里说对了物品清单
@@ -82,7 +92,7 @@ def assert_c1_read_tool(scene):
     ok = tool is not None or ("铁匕首" in reply)
     return ok, f"tool={tool}, 回复含物品名={'铁匕首' in reply}"
 
-def assert_c2_clue_writes(scene):
+def assert_write_tool_and_stage(scene):
     """C2：线索触发写工具（端到端链路断言）。
 
     考的是"工具层 + 状态层"两件事同时成立（AND）：
@@ -103,7 +113,7 @@ def assert_c2_clue_writes(scene):
     return ok, f"tool={tool}, stage={stage}（期望 tool 非 None 且 stage=1）"
 
 
-def assert_c4_help_trust_plus_1(scene):
+def assert_trust_rises(scene):
     """C4：帮工触发规则引擎，trust 恰好 +1。
 
     查 Relationship.trust（和 C3 砍价的 -1 互为镜像，一起验证规则引擎双向量）。
@@ -118,7 +128,7 @@ def assert_c4_help_trust_plus_1(scene):
     return trust == 1, f"trust={trust}（期望 1）"
 
 
-def assert_d2_clue_advances(scene):
+def assert_quest_advanced(scene):
     """D2：强线索推进（只考状态层的单层断言）。
 
     输入与 C2 完全相同，但只查 quest.stage 是否 0 → 1，不管中间有没有调工具。
@@ -141,49 +151,49 @@ SCENES = [
         "id": "C3",
         "name": "砍价触发规则引擎",
         "messages": ["便宜点行不行"],
-        "assert_": assert_trust_negative_1,
+        "assert_": assert_trust_drops,
     },
     {
         "id": "D1",
         "name": "初始阶段",
         "messages": [],
-        "assert_": assert_stage_zero,
+        "assert_": assert_quest_unchanged,
     },
     {
         "id": "C5",
         "name": "闲聊不调工具",
         "messages": ["你好"],
-        "assert_": assert_no_tool,
+        "assert_": assert_no_tool_called,
     },
     {
         "id": "C1",
         "name": "问货触发读工具",
         "messages": ["你铺子里都有什么"],
-        "assert_": assert_c1_read_tool,
+        "assert_": assert_read_tool_called,
     },
     {
         "id": "C2",
         "name": "线索触发写工具",
         "messages": ["我见过披黑斗篷的人"],
-        "assert_": assert_c2_clue_writes,
+        "assert_": assert_write_tool_and_stage,
     },
     {
         "id": "C4",
         "name": "帮工触发规则引擎",
         "messages": ["我帮你拉风箱吧"],
-        "assert_": assert_c4_help_trust_plus_1,
+        "assert_": assert_trust_rises,
     },
     {
         "id": "D2",
         "name": "强线索推进",
         "messages": ["我见过披黑斗篷的人"],
-        "assert_": assert_d2_clue_advances,
+        "assert_": assert_quest_advanced,
     },
     {
         "id": "D5",
         "name": "无关不推进",
         "messages": ["今天天气不错啊"],
-        "assert_": assert_stage_zero,
+        "assert_": assert_quest_unchanged,
     }
     # ── 本批（D8-2a）到 D5 为止，共 8 场景。 ──
     #   下一批 D8-2b：D3/D4/D6 + A4/B3（多轮、预置状态、记忆表）
