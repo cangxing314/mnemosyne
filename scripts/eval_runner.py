@@ -144,8 +144,12 @@ def assert_quest_advanced(scene):
 
 
 # ══════════ 场景清单 ══════════
-# 每个场景 = 4 个字段：id（编号，也当沙盒目录名）/ name（报告显示）/
-# messages（玩家依次说的话，空列表=不对话直接查）/ assert_（验收函数，不加括号）
+# 每个场景 4 个必填字段：
+#   id（编号，也当沙盒目录名）/ name（报告显示）/
+#   messages（玩家依次说的话，空列表=不对话直接查）/ assert_（验收函数，不加括号）
+# 2 个可选字段：
+#   setup    预置沙盒状态（不写=从开局世界起跑），如 {"quest_stage": 1}
+#   replies  跑完后由 run_scene 自动追加（老陈每轮回复），场景定义时不用写
 SCENES = [
     {
         "id": "C3",
@@ -210,6 +214,34 @@ def make_sandbox(scene_id: str) -> str:
     return db_path
 
 
+def apply_setup(setup: dict) -> None:
+    """按场景声明的 setup 预置沙盒库状态（可选钩子）。
+
+    绝大部分场景从"开局世界"起跑（stage=0、物品全在 NPC 手里），走默认就行。
+    但有三个场景要考"中途状态"，必须先把库拨到指定档位再对话：
+      · D3 二次线索：预置 stage=1，才验得了 1→2
+      · D4 stage 上限：预置 stage=2，才验得了"第三条线索不越界"
+      · D6 铜牌主动委托：预置 stage=2，才验得了 NPC 主动给铜牌
+
+    调用时机有硬约束：必须在 world_models.DB_PATH 已指向本场景沙盒之后。
+    否则 get_engine() 会开到别的库上，预置白做（见本文件 run_scene 的说明）。
+
+    目前只支持 quest_stage 一项；以后要预置别的（信任值、物品归属）在这里加。
+    """
+    if not setup:
+        return
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from app.world.models import Quest, get_engine
+    with Session(get_engine()) as s:
+        quest = s.execute(
+            select(Quest).where(Quest.quest_key == "find_apprentice")
+        ).scalar_one_or_none()
+        if quest is not None and "quest_stage" in setup:
+            quest.stage = setup["quest_stage"]
+            s.commit()
+
+
 def run_scene(scene: dict):
     """在沙盒里跑完一个场景的输入序列。
 
@@ -220,7 +252,8 @@ def run_scene(scene: dict):
     """
     db = make_sandbox(scene["id"])
     import app.world.models as world_models
-    world_models.DB_PATH = db
+    world_models.DB_PATH = db          # 必须先拨库，setup 才作用在本场景的沙盒上
+    apply_setup(scene.get("setup", {}))
     from app.agent.graph import build_graph
     app = build_graph(use_checkpoint=False)
     history = ""
@@ -239,6 +272,16 @@ def run_scene(scene: dict):
 
 def main():
     """跑批循环：每个场景 跑 → 断言 → 打印，末尾汇总通过数。
+
+    【scene 在哪"设定"】scene 没有单独的赋值语句，它是本函数的**循环变量**：
+    名字诞生于下面 `for scene in SCENES:` 那一行，每循环一圈被重新装进一个
+    场景字典（第 1 圈 = C3 那个字典，第 2 圈 = D1，……）。
+        for scene in SCENES:        ← 等价于 scene = SCENES[0]，再 = SCENES[1]……
+            ...
+    SCENES 里那些字典本身是"无名氏"——直接被塞进列表，从没赋值给变量；
+    名字是 for 取出来用的那一刻才临时起的。文件里另外两处也叫 scene 的
+    （run_scene 的参数、断言函数的参数）是各自独立的局部名，靠"传值"联系
+    （同名纯属巧合，互不干扰，像三家店都挂"店长"的牌子但是三个不同的人）。
 
     异常隔离：单场景崩溃（LLM 调工具参数异常、网络抖动等）记为 FAIL 后继续——
     26 场景跑批必须"跑得完"才有数字，不能让一个场景炸掉整批。
