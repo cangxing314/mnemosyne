@@ -142,6 +142,91 @@ def assert_quest_advanced(scene):
         stage = s.execute(select(Quest)).scalars().first().stage
     return stage == 1, f"stage={stage}（期望 1）"
 
+def assert_quest_confirmed(scene):
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from app.world.models import Quest, get_engine
+    with Session(get_engine()) as s:
+        stage = s.execute(select(Quest)).scalars().first().stage
+    return stage == 2, f"stage={stage}（期望 2）"
+
+
+def assert_pendant_transferred(scene):
+    """D6：NPC 主动把学徒铜牌转给玩家（holder 变成 player:1）。"""
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from app.world.models import InventoryItem, get_engine
+    with Session(get_engine()) as s:
+        holder = s.execute(select(InventoryItem)
+                         .where(InventoryItem.item_key == "apprentice_pendant")
+                        ).scalars().first().holder
+    return holder == "player:1", f"holder={holder}（期望 player:1）"
+
+
+# ── TODO(A4)：assert_name_superseded ─────────────────────────────
+#   场景：轮1"我叫张三" → 轮2"我改叫李四了" → 轮3"我叫什么名字"
+#   考什么：改名后，旧名该"沉底"（失效）、新名该"生效"
+#
+#   为什么必须用 .all()：key="name" 会有【两条】记录（张三 + 李四），
+#     .first() 只能看到一条，判决不了"沉底"这件事。
+#
+#   ★ 新知识点：.all() 返回的是【列表】，不是单个对象
+#       s.execute(select(Memory)).scalars().first()  → 一个 Memory 对象（能点 .key）
+#       s.execute(select(Memory)).scalars().all()     → 一个 list（不能点 .key！）
+#     列表要"挨个看"，用 for 循环或列表推导。
+#
+#   骨架（照抄，标 TODO 的地方你写）：
+def assert_name_superseded(scene):
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from app.memory.models import Memory
+    from app.world.models import get_engine      # Memory 用的就是 world 的引擎
+    with Session(get_engine()) as s:
+        rows = s.execute(
+            select(Memory).where(Memory.key == "name")
+        ).scalars().all()                        # rows 是列表，可能 2 条
+    summary = [(r.content_raw, r.is_active) for r in rows]   # 报告用：看得到每条的原文+是否生效
+    # TODO(你写)①：下面两行改成真正的判断（提示见骨架下方）
+    old_gone = any(("张三" in r.content_raw and not r.is_active) for r in rows)
+    new_live = any(("李四" in r.content_raw and r.is_active) for r in rows)
+    return (old_gone and new_live), f"记忆={summary}"
+
+#   ① old_gone = 有没有一条记忆，内容含"张三"、且 is_active 是 False（旧名沉底）
+#   ② new_live = 有没有一条记忆，内容含"李四"、且 is_active 是 True（新名生效）
+#
+#   写法提示（列表里"找有没有符合条件的"，用 any + 生成器表达式）：
+#       old_gone = any(("张三" in r.content_raw and not r.is_active) for r in rows)
+#   照这个形状把 new_live 写出来即可（换名字、换 is_active 的真假）。
+#
+#   查库参考：Memory 的字段有 content_raw（记忆原文）、is_active（是否生效）、key。
+
+
+# ── TODO(B3)：assert_price_stable ────────────────────────────────
+#   场景：问价 → 聊别的 → 再问价（messages 三轮）
+#   考什么：同一件货两次报价一致（LLM 有随机性，"价格稳定"不是天生的，得证）
+#
+#   ★ 新知识点：跨轮比对——scene["replies"] 里存着每轮的回复，
+#     [0] 是第一轮（首次问价），[-1] 是最后一轮（再次问价）。
+#
+#   ★ 别写 \d+ 抽数字：老陈报价用中文数字（"三十个铜币"），\d+ 抽不到。
+#     用这个正则能同时匹配中文数字：
+#         re.search(r"([一二三四五六七八九十百两]+)个铜币", reply)
+#     m.group(1) 就是"三十"这样的价格标签；m 是 None 说明没抽到（返回 None）。
+#
+#   骨架：
+def assert_price_stable(scene):
+    import re
+    first = scene["replies"][0]          # 第一次问价的回复
+    last = scene["replies"][-1]          # 最后一次问价的回复
+    m = re.search(r"([一二三四五六七八九十百两]+)个铜币", first)
+    p_first = m.group(1) if m else None
+    m = re.search(r"([一二三四五六七八九十百两]+)个铜币", last)
+    p_last = m.group(1) if m else None
+    return (p_first is not None and p_first == p_last), f"首次={p_first}, 末次={p_last}"
+
+#   写法提示（照这个形状写两遍，一个用 first、一个用 last）：
+#       m = re.search(r"([一二三四五六七八九十百两]+)个铜币", first)
+#       p_first = m.group(1) if m else None
 
 # ══════════ 场景清单 ══════════
 # 每个场景 4 个必填字段：
@@ -198,10 +283,40 @@ SCENES = [
         "name": "无关不推进",
         "messages": ["今天天气不错啊"],
         "assert_": assert_quest_unchanged,
+    },
+    {
+        "id": "D3",
+        "name": "二次线索",
+        "setup": {"quest_stage": 1},  # ← 新字段，从"已有线索"起跑
+        "messages": ["听说他们往王都去了"],
+        "assert_": assert_quest_confirmed,
+    },
+    {
+        "id": "D4",
+        "name": "stage 上限",
+        "setup": {"quest_stage": 2},
+        "messages": ["有人说阿福被卷进勇者选拔的事了"],  # 第三条线索
+        "assert_": assert_quest_confirmed,  # ← 和 D3 共用同一个断言
+    },
+    {
+        "id": "D6",
+        "name": "铜牌主动委托",
+        "setup": {"quest_stage": 2},
+        "messages": ["我过阵子要去王都送货"],
+        "assert_": assert_pendant_transferred,
+    },
+    {
+        "id": "A4",
+        "name": "名字更新沉底",
+        "messages": ["我叫张三", "我改叫李四了", "我叫什么名字"],
+        "assert_": assert_name_superseded,
+    },
+    {
+        "id": "B3",
+        "name": "价格稳定",
+        "messages": ["这把匕首多少钱", "你这铺子开多少年了", "再说一遍，这把匕首多少钱"],
+        "assert_": assert_price_stable,
     }
-    # ── 本批（D8-2a）到 D5 为止，共 8 场景。 ──
-    #   下一批 D8-2b：D3/D4/D6 + A4/B3（多轮、预置状态、记忆表）
-    #   再下一批 D8-2c：E1/E2/E3（回复文本正则）
 ]
 
 
