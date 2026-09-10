@@ -167,20 +167,22 @@ def act(state: GraphState) -> dict:
     dict 推导建"名字→工具"通讯录，按 decide 存的名字找到工具执行，
     结果回灌 tool_result；turn+1 供 build_graph 防死循环。
 
-    参数兜底（9/7 实战）：LLM 调 recall_memory 时偶发参数填空——记忆检索的
-    输入本来就该是玩家本轮原话，代码层自动补上。LLM 会犯的错，代码兜住。
+    参数兜底（9/7 实战 + 9/10 跑批补全）：LLM 调检索工具时偶发参数填空、
+    或把参数名填成 "query"——检索输入本来就该是玩家本轮原话，代码层自动补上、
+    自动翻译。LLM 会犯的错，代码兜住，不能让一个参数失误炸掉整批评测。
     """
     tools = {t.name: t for t in make_tools(state["player_id"])}
     tool_call = state["tool_call"]
     args = tool_call["args"]
-    # 参数兜底 1：LLM 调 recall_memory 偶发参数填空——记忆检索的输入
-    # 本来就该是玩家本轮原话，代码层自动补上。
-    if tool_call["name"] == "tool_recall_memory" and not args.get("user_text"):
-        args = {"user_text": state["user_message"]}
-    # 参数兜底 2：LLM 对检索工具习惯填 "query"（训练先验），
+    # 参数兜底 1：LLM 对检索工具习惯填 "query"（训练先验），
     # 而我们的参数叫 user_text（代码命名不迁就 LLM）——适配层翻译。
-    if tool_call["name"] == "tool_search_lore" and "query" in args and "user_text" not in args:
+    if "query" in args and "user_text" not in args:
         args = {"user_text": args["query"]}
+    # 参数兜底 2：两个检索工具 LLM 偶发填空参数（args={}）——检索的输入
+    # 本来就该是玩家本轮原话，代码层自动补上。（2026-09-10 跑批实测：C2 场景
+    # search_lore 被空参数调用 → pydantic Field required → 整批崩溃）
+    if tool_call["name"] in ("tool_recall_memory", "tool_search_lore") and not args.get("user_text"):
+        args = {"user_text": state["user_message"]}
     result = tools[tool_call["name"]].invoke(args)
     return {"tool_result": result, "turn": state["turn"] + 1, "used_tool": tool_call["name"]}
 
