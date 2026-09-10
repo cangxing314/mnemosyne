@@ -59,6 +59,7 @@ class GraphState(TypedDict):
     world_snapshot: dict
     memories_text: str
     lore_text: str
+    used_tool: str | None
     tool_call: dict | None
     tool_result: str
     npc_reply: str
@@ -181,7 +182,7 @@ def act(state: GraphState) -> dict:
     if tool_call["name"] == "tool_search_lore" and "query" in args and "user_text" not in args:
         args = {"user_text": args["query"]}
     result = tools[tool_call["name"]].invoke(args)
-    return {"tool_result": result, "turn": state["turn"] + 1}
+    return {"tool_result": result, "turn": state["turn"] + 1, "used_tool": tool_call["name"]}
 
 
 def respond(state: GraphState) -> dict:
@@ -259,7 +260,7 @@ def reflect(state: GraphState) -> dict:
         turn=state["turn"],
         user_message=state["user_message"],
         npc_reply=state.get("npc_reply", ""),
-        tool_name=state["tool_call"]["name"] if state.get("tool_call") else None,
+        tool_name=state.get("used_tool"),
         facts=facts,
         trust_delta=delta,
         reason=reason if delta != 0 else None,
