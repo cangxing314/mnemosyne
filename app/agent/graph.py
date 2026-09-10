@@ -22,7 +22,8 @@ from langgraph.graph import END, START, StateGraph
 from openai import OpenAI
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-
+from langgraph.config import get_stream_writer
+from langchain_openai import ChatOpenAI
 from app.agent.prompts import GOAL_PROMPT, REFLECT_PROMPT, SYSTEM_PROMPT, TOOL_RULES
 from app.agent.rules import judge_relationship_change
 from app.agent.tools import make_tools
@@ -195,8 +196,21 @@ def respond(state: GraphState) -> dict:
         {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT},
         {"role": "user", "content": user_content}
     ]
-    resp = client.chat.completions.create(model="deepseek-chat", messages=messages)
-    return {"npc_reply": resp.choices[0].message.content}
+
+    # 流式生成（LangChain 封装）：逐块迭代 + 每块广播，同时攒全文给下游
+    writer = get_stream_writer()
+    parts = []
+    llm = ChatOpenAI(
+        model="deepseek-chat",
+        base_url="https://api.deepseek.com",
+        api_key=os.getenv("DEEPSEEK_API_KEY"),
+    )
+    for chunk in llm.stream(messages):
+        token = chunk.content or ""
+        if token:
+            writer({"token": token})
+            parts.append(token)
+    return {"npc_reply": "".join(parts)}
 
 # reflect 占位节点（D6 实现：对话后抽取新记忆写入记忆库）
 def reflect(state: GraphState) -> dict:
@@ -262,10 +276,12 @@ def route_after_decide(state: GraphState) -> str:
         return "respond"
 
 
-def build_graph():
+def build_graph(use_checkpoint: bool = True):
     """组装状态图：五节点 + 条件边 + ReAct 回环。
 
     act → decide 的回环边是 ReAct 核心：执行完工具带着结果再决策一轮。
+    use_checkpoint=False 给 SSE 流式用：SqliteSaver 不支持异步 astream，
+    而流式路径的 reflect 照常写 turn_log/memories，历史恢复不依赖 checkpoint。
     """
     graph = StateGraph(GraphState)
     graph.add_node("perceive", perceive)
@@ -280,9 +296,11 @@ def build_graph():
     graph.add_edge("act", "decide")
     graph.add_edge("respond", "reflect")
     graph.add_edge("reflect", END)
-    conn = sqlite3.connect("data/checkpoints.db", check_same_thread=False)
-    saver = SqliteSaver(conn)
-    return graph.compile(checkpointer=saver)
+    if use_checkpoint:
+        conn = sqlite3.connect("data/checkpoints.db", check_same_thread=False)
+        saver = SqliteSaver(conn)
+        return graph.compile(checkpointer=saver)
+    return graph.compile()
 # ① 打开一个到 checkpoints.db 文件的"连接"（conn = connection）。
 #    这个文件是存档库。check_same_thread=False = 允许不同线程共用这个连接
 #    （Web 服务里每个请求在独立线程跑，不加这句多请求会炸）

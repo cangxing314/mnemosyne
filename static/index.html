@@ -96,7 +96,7 @@ function resetSession() {
 const box = document.getElementById("box");
 const sendBtn = document.getElementById("sendBtn");
 
-/* 发消息：画自己的气泡 → 禁用输入（防连发）→ POST /chat → 画老陈的回复 */
+/* 发消息（流式版）：画自己的气泡 → 请求 /chat/stream → 老陈的话逐字蹦出来 */
 async function send() {
     const text = box.value.trim();
     if (!text || sendBtn.disabled) return;
@@ -104,14 +104,39 @@ async function send() {
     addMsg("user", text);
     box.disabled = sendBtn.disabled = true;      // 等待期间不许再发
     try {
-        const resp = await fetch("/chat", {
+        const resp = await fetch("/chat/stream", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ message: text, session_id: sessionId }),
         });
         if (!resp.ok) throw new Error("HTTP " + resp.status);
-        const data = await resp.json();
-        addMsg("npc", data.reply);
+
+        // 先建一个空的老陈气泡，后面逐块往里面填字（打字机效果）
+        const log = document.getElementById("log");
+        const div = document.createElement("div");
+        div.className = "msg npc";
+        log.appendChild(div);
+
+        // fetch 流式读：resp.body 是字节流，getReader() 一块一块读
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();       // 字节 → 文字
+        let buffer = "";                          // 攒半截的缓冲区
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;                      // 读完了
+            buffer += decoder.decode(value, { stream: true });
+            // SSE 分块：数据用 "data: xxx\n\n" 分隔——按空行切开
+            const chunks = buffer.split("\n\n");
+            buffer = chunks.pop();                // 最后半截留到下一轮
+            for (const chunk of chunks) {
+                if (chunk.startsWith("data: ")) {
+                    const token = chunk.slice(6); // 去掉 "data: " 前缀
+                    if (token === "[DONE]") continue;
+                    div.textContent += token;     // 往气泡里追加字
+                }
+            }
+            log.scrollTop = log.scrollHeight;     // 边蹦边滚到底
+        }
     } catch (e) {
         addMsg("error", "（后端没响应，检查 uvicorn 是不是还在跑）");
     } finally {
