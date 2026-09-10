@@ -1,7 +1,7 @@
 """种子数据。
 
 seed() 只干一件事：往空库里放进"开局的世界"——
-  1 个演示玩家 + 1 条初始态度 + 3 件占位物品 + 1 个占位任务。
+  1 个演示玩家 + 1 条初始态度 + 10 件物品（全在 NPC 手里）+ 1 个初始任务。
 
 设计要点：
   · seed 自己不开会话（依赖注入）：会话由调用方传入，
@@ -31,12 +31,21 @@ def seed(session: Session) -> None:
     # 2. 初始态度：全 0（既无好感也无恶感）
     session.add(Relationship(player_id=player.id, trust=0, affection=0))
 
-    # 3. 初始物品：都在 NPC 手里（占位物品，D2b 替换）
+    # 3. 初始物品：10 件全在 NPC 手里（对齐角色设定-老陈.md 第六节物品清单）
+    #    前 3 件是早期占位物品，key/name 保持不变（评测断言 C1 已依赖 iron_dagger）；
+    #    apprentice_pendant 是 D6 的断言标的：stage 2 后由 NPC 主动转给玩家。
     session.add_all(
         [
             InventoryItem(item_key="iron_dagger", item_name="铁匕首", holder="npc"),
             InventoryItem(item_key="healing_herb", item_name="止血草药", holder="npc"),
             InventoryItem(item_key="lucky_charm", item_name="幸运符", holder="npc"),
+            InventoryItem(item_key="harvest_sickle", item_name="新打好的镰刀", holder="npc"),
+            InventoryItem(item_key="whetstone", item_name="磨刀石", holder="npc"),
+            InventoryItem(item_key="iron_hoe", item_name="铁锄头", holder="npc"),
+            InventoryItem(item_key="nine_fold_steel", item_name="附魔刀坯", holder="npc"),
+            InventoryItem(item_key="old_bellows", item_name="旧风箱", holder="npc"),
+            InventoryItem(item_key="apprentice_pendant", item_name="学徒铜牌", holder="npc"),
+            InventoryItem(item_key="mountain_ore", item_name="灰烬魔铁矿", holder="npc"),
         ]
     )
 
@@ -46,7 +55,7 @@ def seed(session: Session) -> None:
     )
 
     session.commit()
-    print("种子数据写入完成：1 玩家 / 3 物品 / 1 任务")
+    print("种子数据写入完成：1 玩家 / 10 物品 / 1 任务")
 
 
 def main() -> None:
