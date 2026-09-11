@@ -15,6 +15,7 @@
 import sqlite3
 import json
 import os
+import time
 from typing import TypedDict
 from langgraph.checkpoint.sqlite import SqliteSaver
 from dotenv import load_dotenv
@@ -40,6 +41,15 @@ from app.world.state import get_world_state, update_relationship
 load_dotenv(override=True)
 
 # 开发大脑：DeepSeek（GLM-5.3 余额不足触发备胎预案，见自省文档坑 15）
+# 模型名收敛成一个常量：原先 decide/respond/reflect 三处各写一遍，
+# D11 sweep 要换模型时漏改一处就会出现"半个模型混跑"的假数字。
+#
+# 2026-09-11 实测：旧写法 "deepseek-chat" 已是**遗留别名**，API 响应的
+# resp.model 返回的是 "deepseek-flash"——官方文档现在只列 deepseek-flash /
+# deepseek-v4-pro，并注明"模型名请使用 deepseek-flash"。别名随时可能下线，
+# 所以改用官方名。已探针确认：两者指向同一模型、非思考模式（无
+# reasoning_content）、单次约 1.3s，换成官方名不改变任何行为。
+MODEL_NAME = "deepseek-flash"
 client = OpenAI(base_url="https://api.deepseek.com", api_key=os.getenv("DEEPSEEK_API_KEY"))
 
 
@@ -51,6 +61,9 @@ class GraphState(TypedDict):
     act 填：tool_result（工具执行结果）
     respond 填：npc_reply（老陈的最终回复）
     turn 用于 ReAct 防循环。
+    llm_ms / llm_tokens：本轮所有 LLM 调用的耗时与 token 累计（decide+act+respond+
+    reflect 各自往上加），由 reflect 写进 turn_log 的 latency_ms/tokens 两列——
+    D9 报告的 P50/P95 延迟与单场景成本取的就是这两个数。
     """
     player_id: int
     user_message: str
@@ -63,6 +76,8 @@ class GraphState(TypedDict):
     tool_call: dict | None
     tool_result: str
     npc_reply: str
+    llm_ms: int
+    llm_tokens: int
 
 
 def perceive(state: GraphState) -> dict:
@@ -150,15 +165,22 @@ def decide(state: GraphState) -> dict:
         {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT + "\n\n" + TOOL_RULES},
         {"role": "user", "content": build_context(state) + "\n\n【玩家本轮的话】\n" + state["user_message"]},
     ]
-    resp = client.chat.completions.create(model="deepseek-chat",
+    # 埋点：decide 在 ReAct 回环里会被调多次（每次带上一轮工具结果再决策），
+    # 所以耗时/token 是"累加"而不是"覆盖"——state.get(..., 0) 取上一轮的累计值。
+    start = time.perf_counter()
+    resp = client.chat.completions.create(model=MODEL_NAME,
                                           messages=messages, tools=tools_openai)
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    used_tokens = resp.usage.total_tokens if resp.usage else 0
     tc = resp.choices[0].message.tool_calls
     if tc:
         tool_call = {"name": tc[0].function.name,
                      "args": json.loads(tc[0].function.arguments)}
     else:
         tool_call = None
-    return {"tool_call": tool_call}
+    return {"tool_call": tool_call,
+            "llm_ms": state.get("llm_ms", 0) + elapsed_ms,
+            "llm_tokens": state.get("llm_tokens", 0) + used_tokens}
 
 
 def act(state: GraphState) -> dict:
@@ -204,19 +226,29 @@ def respond(state: GraphState) -> dict:
     ]
 
     # 流式生成（LangChain 封装）：逐块迭代 + 每块广播，同时攒全文给下游
+    # 埋点：流式响应默认不返回 token 用量，stream_usage=True 让它把 usage
+    # 挂在最后一个空块上（实测 DeepSeek 兼容 OpenAI 的 stream_options）。
     writer = get_stream_writer()
     parts = []
+    used_tokens = 0
     llm = ChatOpenAI(
-        model="deepseek-chat",
+        model=MODEL_NAME,
         base_url="https://api.deepseek.com",
         api_key=os.getenv("DEEPSEEK_API_KEY"),
+        stream_usage=True,
     )
+    start = time.perf_counter()
     for chunk in llm.stream(messages):
         token = chunk.content or ""
         if token:
             writer({"token": token})
             parts.append(token)
-    return {"npc_reply": "".join(parts)}
+        if getattr(chunk, "usage_metadata", None):
+            used_tokens = chunk.usage_metadata.get("total_tokens", 0)
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    return {"npc_reply": "".join(parts),
+            "llm_ms": state.get("llm_ms", 0) + elapsed_ms,
+            "llm_tokens": state.get("llm_tokens", 0) + used_tokens}
 
 # reflect 占位节点（D6 实现：对话后抽取新记忆写入记忆库）
 def reflect(state: GraphState) -> dict:
@@ -231,7 +263,13 @@ def reflect(state: GraphState) -> dict:
     # 当成占位符（KeyError）——字面花括号与 format 天生冲突
     filled_prompt = REFLECT_PROMPT.replace("{dialogue}", dialogue)
     messages = [{"role": "system", "content": filled_prompt}]
-    resp = client.chat.completions.create(model="deepseek-chat", messages=messages)
+    start = time.perf_counter()
+    resp = client.chat.completions.create(model=MODEL_NAME, messages=messages)
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    used_tokens = resp.usage.total_tokens if resp.usage else 0
+    # 本轮累计（decide/respond 已经各自加过自己那份，这里续上 reflect 的）
+    acc = {"llm_ms": state.get("llm_ms", 0) + elapsed_ms,
+           "llm_tokens": state.get("llm_tokens", 0) + used_tokens}
     text = resp.choices[0].message.content
     text = text.strip()
     if text.startswith("```"):
@@ -242,7 +280,7 @@ def reflect(state: GraphState) -> dict:
         facts = json.loads(text)
     except json.JSONDecodeError:
         print("reflect 抽取解析失败，跳过本轮（LLM 输出非 JSON）")
-        return {}
+        return acc
     with Session(get_engine()) as session:
         for f in facts:
             new_mem = supersede(session, user_id=str(state["player_id"]), key=f["key"],
@@ -266,9 +304,12 @@ def reflect(state: GraphState) -> dict:
         facts=facts,
         trust_delta=delta,
         reason=reason if delta != 0 else None,
+        model=MODEL_NAME,
+        latency_ms=acc["llm_ms"],
+        tokens=acc["llm_tokens"],
     )
 
-    return {}
+    return acc
 
 
 def route_after_decide(state: GraphState) -> str:
