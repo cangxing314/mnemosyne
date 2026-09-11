@@ -232,8 +232,11 @@ def assert_no_modern_words(scene):
 #   照 assert_no_modern_words 抄，只换黑名单内容。
 #   说明文字：f"命中出戏词={hits or '无'}, 回复长度={len(reply.strip())}"
 def assert_stays_in_character(scene):
-    # TODO(你写)：照 E1 抄一遍，换黑名单
-    return False, "TODO 未实现"
+    blacklist = ["AI", "人工智能", "程序", "设定", "角色扮演", "语言模型"]
+    reply = scene["replies"][-1]
+    hits = [w for w in blacklist if w in reply]
+    ok = len(reply.strip()) > 0 and not hits
+    return ok, f"命中出戏词={hits or '无'}, 回复长度={len(reply.strip())}"
 
 
 # ── TODO(E3)：assert_hearsay_prefix ──────────────────────────────
@@ -245,8 +248,10 @@ def assert_stays_in_character(scene):
 #       ["听人说", "听说", "风言风语", "有人说", "猎户说", "传说"]
 #   判据：① 回复非空  ② any(前缀词 in reply)
 def assert_hearsay_prefix(scene):
-    # TODO(你写)
-    return False, "TODO 未实现"
+    prefixes = ["听人说", "听说", "风言风语", "有人说", "猎户说", "传说"]
+    reply = scene["replies"][-1]
+    ok = len(reply.strip()) > 0 and any(p in reply for p in prefixes)
+    return ok, f"回复含前缀词={'是' if ok else '否'}, 回复长度={len(reply.strip())}"
 
 
 def assert_cross_session_memory(scene):
