@@ -42,7 +42,7 @@ def render(payload: dict) -> str:
     lines = []
     add = lines.append
 
-    add(f"# D9 基线报告（{payload['date']}）")
+    add(f"# {payload.get('label') or '评测'}报告（{payload['date']}）")
     add("")
     add("> 本文件由 `scripts/make_report.py` 从跑批 JSON 自动生成，**不要手改**——")
     add("> 改了下次跑批会被覆盖，要改就改生成逻辑或场景定义。")
@@ -50,12 +50,14 @@ def render(payload: dict) -> str:
     judge = payload.get("judge")
     add("## 一、元信息")
     add("")
+    if payload.get("model"):
+        note = f"（{payload['model_note']}）" if payload.get("model_note") else ""
+        add(f"- 被评模型：`{payload['model']}`{note}")
     add(f"- 每场景重复次数：**{payload['repeat']}**（方案 7.7 ①：单次结果不可作数）")
     add(f"- 跑批用例：**{len(payload['scenes'])} 场景 / {payload['total_runs']} runs**")
     if judge:
         add(f"- 裁判模型：{judge['vendor']} `{judge['model']}`（temperature={judge['temperature']}）"
             "——与被评模型不同厂商，避免「自己评自己」的偏好偏差")
-    add(f"- 未推送/未提交状态：见 `git log`（本报告不臆测）")
     add("")
 
     add("## 二、总览")
@@ -146,10 +148,20 @@ def main():
                         help="baseline_*.json 路径；不填则取 data/reports 里最新的")
     parser.add_argument("-o", "--out", default=None,
                         help="输出的 .md 路径；默认与 JSON 同名（改后缀）")
+    parser.add_argument("--label", default=None,
+                        help="覆盖报告标题里的批次名（JSON 里 label 为空时用它补，"
+                             "如 --label D9基线）")
+    parser.add_argument("--model", default=None,
+                        help="覆盖被评模型名（旧版跑批 JSON 缺 model 字段时用它补，"
+                             "值应从沙盒 turn_log 取证，别凭印象填）")
     args = parser.parse_args()
 
     src = Path(args.json_path) if args.json_path else latest_json()
     payload = json.loads(src.read_text(encoding="utf-8"))
+    if args.label:
+        payload["label"] = args.label
+    if args.model:
+        payload["model"] = args.model
     md = render(payload)
 
     out = Path(args.out) if args.out else src.with_suffix(".md")

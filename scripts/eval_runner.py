@@ -850,14 +850,25 @@ def print_summary(results: list, stats: dict) -> None:
           f"（全部 token 按输出价 ¥{PRICE_OUT_PEAK}/M 估，真实账单更低）")
 
 
-def save_json(results: list, stats: dict, path: str) -> None:
+def save_json(results: list, stats: dict, path: str, label: str | None = None) -> None:
+    """落盘原始结果，供 make_report.py 渲染。
+
+    必须写清"这批数字是哪个模型跑的"——D11 要做跨模型 sweep，
+    同一批场景在不同模型下各跑一遍，报告里若不带模型名，两组数字会认不出谁是谁。
+    """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     payload = {
         "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "label": label,
         "judge": None,
         "scenes": results,
         **stats,
     }
+    try:
+        from app.agent.graph import MODEL_NAME
+        payload["model"] = MODEL_NAME
+    except Exception:                           # noqa: BLE001 — 导不了 app 也要能存档
+        pass
     try:
         from scripts.judge import JUDGE_META
         payload["judge"] = JUDGE_META
@@ -868,7 +879,8 @@ def save_json(results: list, stats: dict, path: str) -> None:
     print(f"\n原始结果已存：{path}")
 
 
-def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None):
+def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
+         label: str | None = None):
     """跑批循环：每场景跑 repeat 次 → 判定 → 分场景/分桶汇总 → 存 JSON。
 
     【scene 在哪"设定"】scene 没有单独的赋值语句，它是本函数的**循环变量**：
@@ -938,7 +950,8 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None):
     print_summary(results, stats)
     # 文件名带"日期_时分"：D10 要跑"改进前/改进后"两批对比，
     # 只按日期命名会让后一次静默覆盖前一次（前一批数字就丢了）。
-    save_json(results, stats, out or f"data/reports/baseline_{datetime.now():%Y-%m-%d_%H%M}.json")
+    save_json(results, stats, out or f"data/reports/baseline_{datetime.now():%Y-%m-%d_%H%M}.json",
+              label=label)
     print(f"总耗时：{time.perf_counter() - started:.0f} 秒")
     return results, stats
 
@@ -952,5 +965,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=str, default=None,
                         help="结果 JSON 输出路径（默认 data/reports/baseline_<日期>_<时分>.json）；"
                              "D10 前后对比时用两个不同路径，避免互相覆盖")
+    parser.add_argument("--label", type=str, default=None,
+                        help="这批数字的批次名（如 'D9基线' / 'D10改进后' / 'GLM-5.3-sweep'）；"
+                             "D11 跨模型 sweep 时用它区分同一场景不同模型的两批结果")
     args = parser.parse_args()
-    main(repeat=args.repeat, only=args.only, out=args.out)
+    main(repeat=args.repeat, only=args.only, out=args.out, label=args.label)
