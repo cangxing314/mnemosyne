@@ -1,9 +1,17 @@
 """A2 断言的变异测试：证明"改住址后旧断言会假 PASS、新断言正确 FAIL"。
 
-为什么要单独为 A2 写：这条断言要查库，光喂假回复不够，得先造一个
-"记忆已更新"的库状态（旧值沉底、新值生效），再喂一条说旧值的回复。
+变异测试 = 喂"必须判挂"的假回复，看断言会不会真 FAIL（恒真的断言比没有更危险，自省坑 47）。
+A2 和 E1/E2/E3 不同：assert_cross_session_memory 不只看回复，还要**查库**（看生效那条
+residence 写了什么），所以得先造一个"记忆已更新过"的库状态——这就是 build_db() 的活。
 
-跑法：.venv\\Scripts\\python.exe scripts/mutate_a2.py
+四组用例（run_case 的四个参数）：
+  ① 正常：生效=灰烬山脉，回复=灰烬山脉       → 期望 PASS（防断言过严）
+  ② ★核心：改住王都（旧值沉底），回复却说灰烬山脉 → 期望 FAIL（不按 is_active 筛就会假 PASS）
+  ③ 边界：改住王都后答王都                  → 期望 FAIL（断言锚定的是初值"灰烬山脉"）
+  ④ 空回复                                → 期望 FAIL
+
+old_assert_logic() 是**故意留着**的修复前写法（.first() 取第一条），用来当对照证
+"旧写法在用例② 假 PASS"。跑法：.venv\\Scripts\\python.exe scripts/mutate_a2.py
 """
 import os
 import shutil
