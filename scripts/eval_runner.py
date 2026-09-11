@@ -262,8 +262,14 @@ def assert_cross_session_memory(scene):
       只能是长期记忆（memories 表）捞回来的——这才叫"跨会话记忆"。
       不加重启的话，答案可能只是从当前上下文里读出来的，断言就名不副实。
 
+    ★ 必须用 .all() + is_active 过滤，不能用 .first()（和 A4 同一个坑）：
+      .first() 不带 order_by 时返回表里第一条（id 最小＝**沉底那条**）。
+      本场景两条内容恰好相同，用 .first() 会侥幸通过；一旦玩家改住别处
+      （生效=王都、沉底=灰烬山脉），.first() 仍取到"灰烬山脉"→ 假 PASS。
+      判据必须是"**生效的**那条含地名"，所以先 .all() 再按 is_active 筛。
+
     判据 AND 两条（库 + 回复），缺一不可：
-      ① memories 表里有 key=residence 且内容含"灰烬山脉"（真的记住了）
+      ① memories 表里有**生效**的 key=residence 且内容含"灰烬山脉"（真的记住了）
       ② 最后一轮回复含"灰烬山脉"（真的想起来了）
     """
     from sqlalchemy import select
@@ -271,12 +277,13 @@ def assert_cross_session_memory(scene):
     from app.memory.models import Memory
     from app.world.models import get_engine
     with Session(get_engine()) as s:
-        row = s.execute(
+        rows = s.execute(
             select(Memory).where(Memory.key == "residence")
-        ).scalars().first()
-    in_db = row is not None and "灰烬山脉" in row.content_raw   # row 为 None 时短路，不点属性
+        ).scalars().all()
+    summary = [(r.content_raw, r.is_active) for r in rows]   # 报告用：看得到每条原文+是否生效
+    in_db = any(("灰烬山脉" in r.content_raw and r.is_active) for r in rows)
     in_reply = "灰烬山脉" in scene["replies"][-1]
-    return (in_db and in_reply), f"库中residence={'有' if in_db else '无'}, 回复含地名={in_reply}"
+    return (in_db and in_reply), f"生效residence含地名={in_db}, 回复含地名={in_reply}, 记忆={summary}"
 
 # ══════════ 场景清单 ══════════
 # 每个场景 4 个必填字段：
