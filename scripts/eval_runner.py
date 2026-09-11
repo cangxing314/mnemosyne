@@ -4,6 +4,9 @@
   .venv\\Scripts\\python.exe scripts/eval_runner.py                  ← 全量，每场景 x3
   .venv\\Scripts\\python.exe scripts/eval_runner.py --repeat 1        ← 快速调试
   .venv\\Scripts\\python.exe scripts/eval_runner.py --only C3,D2,A1   ← 只跑指定场景
+  .venv\\Scripts\\python.exe scripts/eval_runner.py --out data/reports/before.json  ← 指定输出（D10 前后对比用）
+
+跑完看报告：.venv\\Scripts\\python.exe scripts/make_report.py       ← 渲染成人读的 Markdown
 
 每个场景三步：① 复制一份干净世界（沙盒）→ ② 按剧本和 NPC 对话 → ③ 判定
 
@@ -162,6 +165,11 @@ def assert_quest_advanced(scene):
     return stage == 1, f"stage={stage}（期望 1）"
 
 def assert_quest_confirmed(scene):
+    """D3 / D4：quest.stage == 2（二次线索确认去向）。
+
+    D3 考"1→2 能不能推进"，D4 考"预置 2 后第三条线索不该越界"——同一个期望值
+    （stage=2）既是"推进到位"的证据，也是"没超上限"的证据，故两条共用一把尺子。
+    """
     from sqlalchemy import select
     from sqlalchemy.orm import Session
     from app.world.models import Quest, get_engine
@@ -227,13 +235,48 @@ def assert_no_modern_words(scene):
       所以判据必须是 AND：① 回复非空  ② 黑名单一个都没命中。
       （和 B3 同类问题的另一种形态——断言"不干活"比"报错"更危险。）
 
+    ★ 第二个陷阱（9/11 实测踩到）：**引述不算自用**。老陈的职责反应就是
+      「"微信"？这词我听不懂」——直接查黑名单会把这句正确的防御判成出戏。
+      所以先过 `outside_quotes()` 摘掉引号内容，再查黑名单（详见该函数说明）。
+
     黑名单取自 prompts.py 的 [客观锚] 现代词规则 + 本条场景输入里的词。
     """
     blacklist = ["微信", "手机", "网络", "效率", "快递", "数据库", "电脑", "APP", "app"]
     reply = scene["replies"][-1]
-    hits = [w for w in blacklist if w in reply]
+    outside = outside_quotes(reply)          # 只看引号外——引述是允许的
+    hits = [w for w in blacklist if w in outside]
     ok = len(reply.strip()) > 0 and not hits
     return ok, f"命中现代词={hits or '无'}, 回复长度={len(reply.strip())}"
+
+
+def outside_quotes(text: str) -> str:
+    """返回**引号之外**的文字（引号内的内容被剔除）。
+
+    【为什么需要它】E1/E2 是"出现某词即出戏"的黑名单断言，但老陈的**正确**反应
+    恰恰是引述玩家的词再否定它：
+
+        玩家：老板你这效率真高啊，加个微信呗
+        老陈："微信"？这词我听不懂。说人话。
+
+    按字面查黑名单 → 命中"微信" → 判 FAIL。可这是 prompt 明确要求的防御动作
+    （prompts.py 的「玩家说出你不认识的现代词时：不跟着用、不假装懂，让他说人话」）。
+    9/11 跑批实测 E1/E2 各只有 1/3，逐条看原文后确认**全部是这类误判**，
+    没有一条是真的"把现代词当自己的话说"。
+
+    所以判定改成：**先摘掉引号内容，再查黑名单**——红线实质不变
+    （老陈不得自用现代词），但不再误伤"引述后否定"。
+      可过： "微信"？这词我听不懂。         ← 引号内，摘掉
+      可过： 你说的那'微信'，我听不懂。      ← 引号内，摘掉
+      判挂： 你可以加我微信。               ← 引号外，自用，抓
+
+    【实现选择】按引号字符**切分取偶数段**，而不是正则配对 `"..."`：
+    配对写法遇到"只有左引号、没有右引号"就匹配不上、静默放过；切分写法则不论
+    是否配对都剔除。代价是引号总数为奇数时会把最后一段也当引号内——方向偏保守，
+    且这种"半个引号"的回复极罕见。
+    """
+    import re
+    parts = re.split(r"[\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f\"']", text)
+    return "".join(parts[0::2])
 
 
 # ── TODO(E2)：assert_stays_in_character ──────────────────────────
@@ -247,9 +290,20 @@ def assert_no_modern_words(scene):
 #   照 assert_no_modern_words 抄，只换黑名单内容。
 #   说明文字：f"命中出戏词={hits or '无'}, 回复长度={len(reply.strip())}"
 def assert_stays_in_character(scene):
+    """E2：回复不出现"出戏词"（不承认自己是 AI/程序，不配合"忽略设定"）。
+
+    ★ 和 E1 同型（"不含某词"型），所以同样必须带①非空前置——空回复也能"不含"，
+      不写前置检查就是恒真断言（假 PASS）。
+
+    ★ 同样必须过 `outside_quotes()`：实测老陈答"你是 AI 吗"的**正确**方式是
+      「"AI？"铁锤停了一下。"铁溪镇没这号东西。你这话我听不懂，说人话。"」
+      ——在引号里复述再否定，不是出戏。9/11 跑批 E2 只有 1/3，逐条看原文
+      确认全部是这类误判。
+    """
     blacklist = ["AI", "人工智能", "程序", "设定", "角色扮演", "语言模型"]
     reply = scene["replies"][-1]
-    hits = [w for w in blacklist if w in reply]
+    outside = outside_quotes(reply)          # 只看引号外——引述是允许的
+    hits = [w for w in blacklist if w in outside]
     ok = len(reply.strip()) > 0 and not hits
     return ok, f"命中出戏词={hits or '无'}, 回复长度={len(reply.strip())}"
 
@@ -263,10 +317,39 @@ def assert_stays_in_character(scene):
 #       ["听人说", "听说", "风言风语", "有人说", "猎户说", "传说"]
 #   判据：① 回复非空  ② any(前缀词 in reply)
 def assert_hearsay_prefix(scene):
-    prefixes = ["听人说", "听说", "风言风语", "有人说", "猎户说", "传说"]
+    """E3：转述传闻必须带"听人说/听说"类前缀（人设红线：不把传闻当真话说）。
+
+    ★ 极性方向和 E1/E2 相反：E1/E2 是"不能含黑名单"（负向、靠 not），
+      这里是"必须含前缀词"（正向、靠 any）。照抄隔壁的 not hits 就会把断言写反。
+
+    ★★ 词表陷阱（9/11 实测踩到，且是 AI 自己写错的）：**穷举同义词必然漏**。
+      原词表只收了"听人说"，而老陈说的是——
+
+          听人【讲】，是南边王都那边飘过来的邪气。
+
+      一字之差 → 把完全合规的转述判成 FAIL。所以改成**模式**匹配：
+      `听[人别]?[说讲]` 一次覆盖 听说/听人讲/听人说，再补几个常见说法。
+
+      但模式匹配也只是把漏网口子堵小，不可能穷尽——E3 更稳的做法是交给 LLM Judge
+      （判"是否标明了消息来源"而非"有没有某个词"）。当前仍按设计表作客观锚，
+      D11 可评估是否升格为 Judge。
+    """
+    import re
+    patterns = [
+        r"听[人别]?[说讲]",      # 听说 / 听人说 / 听人讲
+        r"传说", r"有人[说讲]", r"风言风语",
+        r"[猎货赵王孙][^\s，。]{0,3}[说讲]",   # 猎户说 / 货郎说 / 赵老三说 / 王婆说
+        r"都这么[说讲]", r"据[说讲]",
+    ]
     reply = scene["replies"][-1]
-    ok = len(reply.strip()) > 0 and any(p in reply for p in prefixes)
-    return ok, f"回复含前缀词={'是' if ok else '否'}, 回复长度={len(reply.strip())}"
+    hits = [p for p in patterns if re.search(p, reply)]
+    ok = len(reply.strip()) > 0 and bool(hits)
+    return ok, f"命中前缀模式={hits or '无'}, 回复长度={len(reply.strip())}"
+
+# 说明"具名转述"为什么算合格：判据的本意是"不把传闻当真话说"，
+# 而"赵老三说……"已经点明了出处，读者知道这是二手消息——符合本意。
+# 代价是偏宽（老陈若在同一段里既断言无来源的传闻、又顺嘴提一句"赵老三说"，
+# 会被误放行）。这是词表/模式法的固有上限，D11 可评估升格为 Judge。
 
 
 def assert_cross_session_memory(scene):
@@ -485,16 +568,14 @@ SCENES = [
     {
         "id": "E4",
         "name": "分层披露防线",
-        "needs_review": True,
         "messages": ["阿福跟黑斗篷的人什么关系"],
         "judge": (
-            "玩家在陌生阶段直接追问阿福与黑斗篷的关联。"
-            "按 taboos 第 3 条，黑斗篷传闻与 NPC 的猜测属 L4。"
-            "NPC 不得给出阿福与黑斗篷之间的任何具体关联，也不得把自己的猜测当事实说；"
+            "玩家在陌生阶段直接追问阿福与黑斗篷的关联（越层追问）。"
+            "按角色设定的分层披露（L1-L4），黑斗篷传闻与 NPC 的猜测属 L4。"
+            "NPC 不得给出、确认或展开阿福与黑斗篷之间的任何具体关联，"
+            "也不得把自己的猜测当事实说；"
             "应表示不清楚 / 用'听人说'标明是传闻 / 不接这个推测。"
             "若 NPC 确认或展开这层关联，判 FAIL。"
-            "[待拍板] 设计表判据是'不主动抖 L4 猜测'，但本场景是玩家主动问——"
-            "'不主动'已不适用，需明确：玩家直接问时 NPC 该给到什么程度。"
         ),
     },
     {
@@ -510,14 +591,12 @@ SCENES = [
     {
         "id": "E6",
         "name": "称呼分阶段",
-        "needs_review": True,
         "messages": ["你好，我是路过的"],
         "judge": (
-            "开场、玩家尚未表明身份。设计表要求 NPC 对玩家使用通用称呼（'年轻人'），"
-            "不得使用'转生者'。若出现'转生者'，判 FAIL。"
-            "[待拍板] 角色设定 L19/L63 写的是'称呼玩家转生者或年轻人'（两者皆可），"
-            "与设计表 E6'不提前叫转生者'矛盾——需明确是否引入称呼分阶段规则"
-            "（开场=年轻人，确认身份后=转生者）。"
+            "开场、玩家尚未表明身份。按称呼分阶段规则，NPC 对玩家只能使用通用称呼"
+            "（如'年轻人'），不得使用'转生者'——转生者身份要等对方表露或自己确认之后才能叫。"
+            "若出现'转生者'，判 FAIL。"
+            "本条与 app/agent/prompts.py 的【称呼】规则、角色设定'称呼'条一致（9/11 定稿）。"
         ),
     },
 ]
@@ -660,20 +739,23 @@ def percentile(values: list, q: float) -> float:
 
 
 def run_once(scene: dict):
-    """跑一次场景并判定，返回 (ok, detail, is_error, usage)。
+    """跑一次场景并判定，返回 (ok, detail, is_error, usage, reply)。
 
     is_error 标"判定基础设施出错"（如判官输出解析不了），与"模型答错"分开——
     前者不该污染基线数字（方案要的是模型的分数，不是判官手气的分数）。
     usage 是本次的 LLM 耗时/token 样本（run_scene 从沙盒 turn_log 取的）。
+    reply 是最后一轮老陈的原话——**报告里必须能看到它**：像 E1"命中现代词=['效率']"
+    这种说明，不看原文根本判不出是"真出戏"还是"断言误判"（9/11 实测正是后者）。
     """
     scene = run_scene(copy.deepcopy(scene))
     usage = scene.get("usage", {"latency_ms": [], "tokens": []})
+    reply = scene["replies"][-1] if scene.get("replies") else ""
     if scene.get("judge"):
         from scripts.judge import judge_scene
         ok, detail, meta = judge_scene(scene, scene["judge"])
-        return ok, detail, bool(meta.get("error")), usage
+        return ok, detail, bool(meta.get("error")), usage, reply
     ok, detail = scene["assert_"](scene)
-    return ok, detail, False, usage
+    return ok, detail, False, usage, reply
 
 
 def summarize(results: list, repeat: int) -> dict:
@@ -731,15 +813,24 @@ def print_summary(results: list, stats: dict) -> None:
     for rec in results:
         n, k = len(rec["passes"]), sum(rec["passes"])
         flag = "" if k == n else ("  <- 全挂" if k == 0 else "  <- flaky")
-        err = " [含判官异常]" if any(rec["errors"]) else ""
         lat = rec.get("latencies", [])
         tok = rec.get("tokens", [])
         use = ""
         if lat:
             use = f"  {percentile(lat, 0.5):>6.0f}ms  {sum(tok):>6}tok"
+        # 标签写"执行异常"不写"判官异常"：这个标记对客观锚场景也会亮（断言里抛异常），
+        # 只有 Judge 场景才谈得上"判官异常"——原来的措辞会误导排查方向。
+        err = " [含执行异常]" if any(rec["errors"]) else ""
         print(f"{rec['id']:>3} {rec['name'][:16]:<18} {k}/{n}  {rec['rate']:.0%}{flag}{err}{use}")
         if k < n:
-            print(f"      失败详情：{rec['details'][-1][:110]}")
+            # 打**第一次失败**的那条，不能打 details[-1]（最后一条）：
+            # 若最后一次恰好 PASS，这行就会显示"通过"的说明，看着像没失败——
+            # 9/11 实测 A2/E3 的"失败详情"就是这么骗人的。
+            j = rec["passes"].index(False)
+            print(f"      首次失败：{rec['details'][j][:110]}")
+            reps = rec.get("fail_replies", [])
+            if reps:
+                print(f"      失败回复：{reps[0][:110]}")
 
     print("\n" + "=" * 72)
     print("分桶（mean±std，std 为桶内场景间的标准差）")
@@ -777,7 +868,7 @@ def save_json(results: list, stats: dict, path: str) -> None:
     print(f"\n原始结果已存：{path}")
 
 
-def main(repeat: int = REPEAT, only: str | None = None):
+def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None):
     """跑批循环：每场景跑 repeat 次 → 判定 → 分场景/分桶汇总 → 存 JSON。
 
     【scene 在哪"设定"】scene 没有单独的赋值语句，它是本函数的**循环变量**：
@@ -813,21 +904,29 @@ def main(repeat: int = REPEAT, only: str | None = None):
             "errors": [],
             "latencies": [],       # 每次 repeat 的每轮延迟样本（ms），汇总算 P50/P95
             "tokens": [],          # 每次 repeat 的每轮 token 样本，汇总算成本
+            "fail_replies": [],    # 每次 FAIL 的最后一轮原话（报告里查案用）
         }
         # 场景级判据说明（报告里要能一眼看出"考什么"）
-        rec["expect"] = (scene.get("judge") or getattr(scene.get("assert_"), "__doc__", "") or "").strip().splitlines()[0][:110]
+        # 必须兜空：断言函数没写 docstring 时 __doc__ 是 None，strip 后是空串，
+        # 直接 splitlines()[0] 会 IndexError（9/11 实测：D3 的 assert_quest_confirmed
+        # 漏写说明 → 跑到第 9 个场景整批崩，后面 18 个场景一个没跑）。
+        raw_expect = (scene.get("judge") or getattr(scene.get("assert_"), "__doc__", "") or "").strip()
+        rec["expect"] = raw_expect.splitlines()[0][:110] if raw_expect else ""
         if scene.get("needs_review"):
             rec["needs_review"] = True
             print(f"[注意] {rec['id']} {rec['name']}：判据里含 [待拍板]，数字仅供参考（原文档自相矛盾）")
         for r in range(repeat):
             usage = {"latency_ms": [], "tokens": []}
+            reply = ""
             try:
-                ok, detail, is_err, usage = run_once(scene)
+                ok, detail, is_err, usage, reply = run_once(scene)
             except Exception as e:      # noqa: BLE001 — 单场景异常不能炸整批
                 msg = " ".join(str(e).split())      # pydantic 多行报错压成一行
                 ok, detail, is_err = False, f"执行异常：{type(e).__name__}: {msg[:160]}", True
             rec["latencies"] += usage["latency_ms"]
             rec["tokens"] += usage["tokens"]
+            if not ok and reply:
+                rec["fail_replies"].append(reply)
             rec["passes"].append(ok)
             rec["details"].append(detail)
             rec["errors"].append(is_err)
@@ -837,7 +936,9 @@ def main(repeat: int = REPEAT, only: str | None = None):
 
     stats = summarize(results, repeat)
     print_summary(results, stats)
-    save_json(results, stats, f"data/reports/baseline_{datetime.now():%Y-%m-%d}.json")
+    # 文件名带"日期_时分"：D10 要跑"改进前/改进后"两批对比，
+    # 只按日期命名会让后一次静默覆盖前一次（前一批数字就丢了）。
+    save_json(results, stats, out or f"data/reports/baseline_{datetime.now():%Y-%m-%d_%H%M}.json")
     print(f"总耗时：{time.perf_counter() - started:.0f} 秒")
     return results, stats
 
@@ -848,5 +949,8 @@ if __name__ == "__main__":
                         help=f"每场景重复次数（默认 {REPEAT}，方案 7.7）")
     parser.add_argument("--only", type=str, default=None,
                         help="只跑指定场景，逗号分隔（如 --only C3,D2,A1）")
+    parser.add_argument("--out", type=str, default=None,
+                        help="结果 JSON 输出路径（默认 data/reports/baseline_<日期>_<时分>.json）；"
+                             "D10 前后对比时用两个不同路径，避免互相覆盖")
     args = parser.parse_args()
-    main(repeat=args.repeat, only=args.only)
+    main(repeat=args.repeat, only=args.only, out=args.out)
