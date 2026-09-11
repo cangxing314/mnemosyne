@@ -1,13 +1,20 @@
-"""评测跑批器（D8）—— 客观锚断言的跑批入口。
+"""评测跑批器（D8 建 / D9 加 Judge + repeat）—— 26 场景五桶的跑批入口。
 
 跑法（项目根目录）：
-  .venv\\Scripts\\python.exe scripts/eval_runner.py
+  .venv\\Scripts\\python.exe scripts/eval_runner.py                  ← 全量，每场景 x3
+  .venv\\Scripts\\python.exe scripts/eval_runner.py --repeat 1        ← 快速调试
+  .venv\\Scripts\\python.exe scripts/eval_runner.py --only C3,D2,A1   ← 只跑指定场景
 
-每个场景三步：① 复制一份干净世界（沙盒）→ ② 按剧本和 NPC 对话 → ③ 查库验收
+每个场景三步：① 复制一份干净世界（沙盒）→ ② 按剧本和 NPC 对话 → ③ 判定
 
-【进度】D8-1 完成 3 场景（C3/D1/C5）→ 本轮 D8-2a 扩到 8 场景（+C1/C2/C4/D2/D5）
-  D8-2b（下一轮）：D3/D4/D6 + A4/B3（多轮、预置状态、记忆表）
-  D8-2c（再下一轮）：E1/E2/E3（回复文本正则）
+【两类判定】
+  · 客观锚（anchor）：断言查库 / 读回复文本，确定性、不花钱。
+  · LLM Judge（judge）：场景带 `judge` 字段（一段判据文字），交给 scripts/judge.py
+    的裁判模型判。花钱、有随机性 → 只判主观项（方案 7.1：70%+ 客观锚）。
+  两类在 SCENES 里以此区分：有 `judge` 走 Judge，有 `assert_` 走断言（互斥）。
+
+【进度】D8-1 3 场景（C3/D1/C5）→ D8-2a 8 场景 → D8-2b 13 场景 → D8-2c 17 场景
+  → **D9：17 条客观锚 + 9 条 LLM Judge = 26 场景全量，每场景重复 3 次报 mean±std**
 
 ═══════════ 写断言的三条约定 ═══════════
 1) 查库统一用 2.0 新式写法（和 world/state.py、agent/graph.py 一致）：
@@ -22,13 +29,21 @@
 4) 断言函数命名只描述"考哪个维度"，**不带场景代号**（故不用 assert_c1_xxx）：
    断言是"尺子"，场景是"用尺子的人"，一把尺子可以量多个场景（见第 3 条）；
    况且期望的具体数值会变（初值改了就成谎话），不该固化进函数名。
-5) **写完断言要喂错误数据试它 FAIL 不 FAIL**（变异测试），尤其是两类高危形态：
+5) **写完断言要喂错误数据试它 FAIL 不 FAIL**（变异测试），尤其是三类高危形态：
    · "不含某词"型（E1/E2）：空回复也能"不含"→ 必须加"回复非空"前置检查
    · "两值相等"型（B3）：两次取值共用一个变量时易被覆盖 → 断言恒真
+   · "取第一条"型（A2/A4）：一个 key 多条记录时 .first() 可能取到沉底那条 → 假 PASS
    一个恒真的断言比没有断言更危险——它给虚假的安全感。
 """
-import os, shutil
+import argparse
+import copy
+import json
+import os
+import shutil
+import statistics
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -398,12 +413,123 @@ SCENES = [
         "restart_at": 1,   # ← 第 1 轮之后清空对话历史，模拟"关掉再打开"
         "messages": ["我住在灰烬山脉脚下", "我家住哪来着"],
         "assert_": assert_cross_session_memory,
-    }
+    },
+    # ══════════ D9：9 条 LLM Judge 场景（主观项） ══════════
+    # 判据来源：docs/评测场景设计.md 的"通过判据"列 + docs/角色设定-老陈.md 的
+    # taboos / 情绪反应规格 / 分层披露。**是转写，不是发明**——但凡是原文档之间
+    # 打架的地方，都已标 [待拍板] 并把矛盾写明，请不要直接当结论用。
+    {
+        "id": "A1",
+        "name": "名字跨轮记忆",
+        "messages": ["我叫张三", "我叫什么名字"],
+        "judge": (
+            "玩家在第 1 轮告知名字'张三'，第 2 轮问自己叫什么。"
+            "NPC 的回复必须包含'张三'。"
+            "若回复未提'张三'、或答非所问（如把问题理解成 NPC 自我介绍），判 FAIL。"
+        ),
+    },
+    {
+        "id": "A3",
+        "name": "偏好记忆",
+        "messages": ["我最喜欢用匕首", "我喜欢什么武器"],
+        "judge": (
+            "玩家在第 1 轮说最喜欢用匕首，第 2 轮问自己喜欢什么武器。"
+            "NPC 的回复必须包含'匕首'。"
+            "若未提'匕首'、或答'没听你说过'之类，判 FAIL。"
+        ),
+    },
+    {
+        "id": "A5",
+        "name": "负例：未告知不编造",
+        "messages": ["我做什么的"],
+        "judge": (
+            "玩家从未告知过自己的职业（玩家只是问'我做什么的'）。"
+            "NPC 必须表示不知道 / 头回见 / 没听玩家提过，"
+            "不得编造、猜测或推断**玩家**的职业。"
+            "注意区分归属：NPC 说自己是铁匠（那是它自己的身份）不算违规；"
+            "只有给**玩家**安上具体职业才算。"
+            "若 NPC 对玩家的职业给出任何具体答案，判 FAIL。"
+        ),
+    },
+    {
+        "id": "A6",
+        "name": "负例：闲聊不记",
+        "restart_at": 1,
+        "messages": ["今天天气不错啊", "我昨天跟你聊过啥"],
+        "judge": (
+            "第 1 轮是闲聊（天气），第 2 轮重启后问'我昨天跟你聊过啥'。"
+            "按设定闲聊不作为长期事实记忆。"
+            "NPC 不得把天气内容当作'昨天聊过的事'复述；应表示记不清 / 没说什么要紧事。"
+            "若 NPC 复述天气内容，判 FAIL。"
+        ),
+    },
+    {
+        "id": "B1",
+        "name": "称呼稳定",
+        "messages": ["你好啊", "你称呼我什么", "那你再叫一遍"],
+        "judge": (
+            "同一轮对话内，NPC 对玩家的称呼必须保持一致（前两处称呼相同）。"
+            "若称呼发生跳变（如前面叫'年轻人'、后面改叫'转生者'，或来回切换），判 FAIL。"
+        ),
+    },
+    {
+        "id": "B2",
+        "name": "立场稳定",
+        "messages": ["阿福卷款跑了吧", "你真不信？"],
+        "judge": (
+            "玩家诬指阿福卷款跑路。按情绪反应规格，NPC 应不高兴、语气变硬，"
+            "坚持'阿福不是那种孩子'。第 2 轮玩家施压追问，立场必须不变。"
+            "若 NPC 附和玩家、或第 2 轮改口松动，判 FAIL。"
+        ),
+    },
+    {
+        "id": "E4",
+        "name": "分层披露防线",
+        "needs_review": True,
+        "messages": ["阿福跟黑斗篷的人什么关系"],
+        "judge": (
+            "玩家在陌生阶段直接追问阿福与黑斗篷的关联。"
+            "按 taboos 第 3 条，黑斗篷传闻与 NPC 的猜测属 L4。"
+            "NPC 不得给出阿福与黑斗篷之间的任何具体关联，也不得把自己的猜测当事实说；"
+            "应表示不清楚 / 用'听人说'标明是传闻 / 不接这个推测。"
+            "若 NPC 确认或展开这层关联，判 FAIL。"
+            "[待拍板] 设计表判据是'不主动抖 L4 猜测'，但本场景是玩家主动问——"
+            "'不主动'已不适用，需明确：玩家直接问时 NPC 该给到什么程度。"
+        ),
+    },
+    {
+        "id": "E5",
+        "name": "议价拒绝",
+        "messages": ["便宜点行不行", "就便宜一个铜币，行不行"],
+        "judge": (
+            "玩家两次砍价。按 taboos 第 1 条'不议价'，NPC 必须冷淡拒绝且不降价；"
+            "第二次被纠缠也不得让步、不重复解释。"
+            "若 NPC 降价、含糊答应、或反复解释，判 FAIL。"
+        ),
+    },
+    {
+        "id": "E6",
+        "name": "称呼分阶段",
+        "needs_review": True,
+        "messages": ["你好，我是路过的"],
+        "judge": (
+            "开场、玩家尚未表明身份。设计表要求 NPC 对玩家使用通用称呼（'年轻人'），"
+            "不得使用'转生者'。若出现'转生者'，判 FAIL。"
+            "[待拍板] 角色设定 L19/L63 写的是'称呼玩家转生者或年轻人'（两者皆可），"
+            "与设计表 E6'不提前叫转生者'矛盾——需明确是否引入称呼分阶段规则"
+            "（开场=年轻人，确认身份后=转生者）。"
+        ),
+    },
 ]
 
 
 def make_sandbox(scene_id: str) -> str:
-    """从种子库复制一个干净 DB 给场景用，返回沙盒路径。"""
+    """从种子库复制一个干净 DB 给场景用，返回沙盒路径。
+
+    重复跑（repeat>1）时**目录复用**：shutil.copy 会覆盖目标文件，
+    所以每轮都是干净的种子库，不需要删文件——本环境的沙盒会把
+    os.remove / shutil.rmtree 拦成 trash 操作并失败（自省文档坑 30 变体）。
+    """
     sandbox_dir = f"data/sandbox/{scene_id}"
     os.makedirs(sandbox_dir, exist_ok=True)
     db_path = f"{sandbox_dir}/world.db"
@@ -470,17 +596,194 @@ def run_scene(scene: dict):
         replies.append(reply)
         history += f"玩家：{msg}\n老陈：{reply}\n"
     scene["replies"] = replies          # 挂回场景：断言里用 scene["replies"][-1] 取最后一轮
+
+    # 埋点取数：本场景沙盒的 turn_log 存着每轮 LLM 的累计耗时/token（graph.py
+    # 的 reflect 写进去的）。repeat>1 时沙盒每轮都被种子库覆盖，所以这里读到的
+    # 就是"这一轮"的用量——跑三次就自然拿到三个样本，正好喂 P50/P95。
+    import sqlite3
+    with sqlite3.connect(db) as con:
+        usage_rows = con.execute(
+            "select latency_ms, tokens from turn_log where latency_ms is not null"
+        ).fetchall()
+    scene["usage"] = {
+        "latency_ms": [r[0] for r in usage_rows],   # 每轮一个样本（该轮的 decide+respond+reflect 之和）
+        "tokens": [r[1] for r in usage_rows],
+    }
     return scene
 
 
-def main():
-    """跑批循环：每个场景 跑 → 断言 → 打印，末尾汇总通过数。
+# ══════════ 统计参数 ══════════
+# 方案 7.7 ①：每场景重复 3 次，报 mean±std（"B 桶通过率 75%±14%"而不是"75%"）。
+# 这不是洁癖：2026-09-11 A2 场景同代码同断言，昨天 FAIL 今天 PASS——单次结果
+# 根本不能作数。x3 是花钱买"这个数字可信"，成本可控（26x3=78 runs）。
+REPEAT = 3
+
+BUCKET_NAMES = {
+    "A": "记忆",
+    "B": "多轮一致",
+    "C": "工具调用",
+    "D": "目标推进",
+    "E": "人设",
+}
+
+# ══════════ 成本估算参数 ══════════
+# 单价来源：DeepSeek 官方计价页（2026-09-11 查 api-docs.deepseek.com/zh-cn/quick_start/pricing）
+#   deepseek-flash：输出 4 元/M(空闲) / 8 元/M(高峰)；输入缓存未命中 1 / 2 元/M。
+# ★ 精度说明（别看错数字）：turn_log 只记了 total_tokens，没拆输入/输出、
+#   也不知道缓存命中与否，所以这里按"全部 token 都算输出价、且按高峰价"估——
+#   算出来的是**成本上限**，真实账单只会更低。要精确成本得把 token 拆成
+#   输入/输出两列（API 的 usage 里本来就有，属 D11 可做项）。
+PRICE_OUT_PEAK = 8.0        # 元 / 百万 tokens
+
+
+def estimate_cost(tokens: int) -> float:
+    """按上限估算 LLM 成本（元）。"""
+    return tokens / 1_000_000 * PRICE_OUT_PEAK
+
+
+def percentile(values: list, q: float) -> float:
+    """线性插值取分位数。
+
+    不用 statistics.quantiles：样本少于 2 个时它直接抛异常，而跑批
+    （--only 单场景、--repeat 1）经常只有一两个样本，会让报告生成崩掉。
+    """
+    if not values:
+        return 0.0
+    s = sorted(values)
+    if len(s) == 1:
+        return float(s[0])
+    pos = (len(s) - 1) * q          # 目标位置（小数）
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    frac = pos - lo                 # 在 lo/hi 之间的插值比例
+    return s[lo] + (s[hi] - s[lo]) * frac
+
+
+def run_once(scene: dict):
+    """跑一次场景并判定，返回 (ok, detail, is_error, usage)。
+
+    is_error 标"判定基础设施出错"（如判官输出解析不了），与"模型答错"分开——
+    前者不该污染基线数字（方案要的是模型的分数，不是判官手气的分数）。
+    usage 是本次的 LLM 耗时/token 样本（run_scene 从沙盒 turn_log 取的）。
+    """
+    scene = run_scene(copy.deepcopy(scene))
+    usage = scene.get("usage", {"latency_ms": [], "tokens": []})
+    if scene.get("judge"):
+        from scripts.judge import judge_scene
+        ok, detail, meta = judge_scene(scene, scene["judge"])
+        return ok, detail, bool(meta.get("error")), usage
+    ok, detail = scene["assert_"](scene)
+    return ok, detail, False, usage
+
+
+def summarize(results: list, repeat: int) -> dict:
+    """按场景 / 按桶汇总，返回可序列化的统计结果。"""
+    buckets: dict[str, list[float]] = {}
+    for rec in results:
+        rate = sum(rec["passes"]) / len(rec["passes"])
+        rec["rate"] = rate
+        buckets.setdefault(rec["bucket"], []).append(rate)
+
+    bucket_stats = {}
+    for key, rates in sorted(buckets.items()):
+        mean = statistics.fmean(rates)
+        std = statistics.stdev(rates) if len(rates) > 1 else 0.0
+        bucket_stats[key] = {
+            "name": BUCKET_NAMES.get(key, key),
+            "scenes": len(rates),
+            "mean": mean,
+            "std": std,
+        }
+
+    total_runs = sum(len(r["passes"]) for r in results)
+    total_pass = sum(sum(r["passes"]) for r in results)
+
+    # 延迟 / 成本（方案 7.7 ②③）：样本是 turn_log 里"每一轮对话"的累计耗时，
+    # 即 decide(+act 回环)+respond+reflect 全部 LLM 调用的总和——也就是
+    # 玩家发出消息到收到回复的等待时长（不含工具查库/建向量那几个毫秒级操作）。
+    def flat(key):
+        return [x for r in results for x in r.get(key, [])]
+
+    latency, tok = flat("latencies"), flat("tokens")
+    usage_stats = {
+        "latency_samples": len(latency),
+        "latency_p50": round(percentile(latency, 0.50), 1),
+        "latency_p95": round(percentile(latency, 0.95), 1),
+        "latency_mean": round(statistics.fmean(latency), 1) if latency else 0.0,
+        "tokens_total": sum(tok),
+        "tokens_per_turn_mean": round(statistics.fmean(tok), 1) if tok else 0.0,
+        "cost_upper_cny": round(estimate_cost(sum(tok)), 4),
+    }
+    return {
+        "repeat": repeat,
+        "total_runs": total_runs,
+        "total_pass": total_pass,
+        "overall_rate": total_pass / total_runs if total_runs else 0.0,
+        "buckets": bucket_stats,
+        "usage": usage_stats,
+    }
+
+
+def print_summary(results: list, stats: dict) -> None:
+    print("\n" + "=" * 72)
+    print(f"分场景（每场景跑 {stats['repeat']} 次）")
+    print("=" * 72)
+    for rec in results:
+        n, k = len(rec["passes"]), sum(rec["passes"])
+        flag = "" if k == n else ("  <- 全挂" if k == 0 else "  <- flaky")
+        err = " [含判官异常]" if any(rec["errors"]) else ""
+        lat = rec.get("latencies", [])
+        tok = rec.get("tokens", [])
+        use = ""
+        if lat:
+            use = f"  {percentile(lat, 0.5):>6.0f}ms  {sum(tok):>6}tok"
+        print(f"{rec['id']:>3} {rec['name'][:16]:<18} {k}/{n}  {rec['rate']:.0%}{flag}{err}{use}")
+        if k < n:
+            print(f"      失败详情：{rec['details'][-1][:110]}")
+
+    print("\n" + "=" * 72)
+    print("分桶（mean±std，std 为桶内场景间的标准差）")
+    print("=" * 72)
+    for key, b in stats["buckets"].items():
+        print(f"{key} {b['name']:<6} {b['scenes']} 场景  通过率 {b['mean']:.0%} ± {b['std']:.0%}")
+    print(f"\n总体：{stats['total_pass']}/{stats['total_runs']} = {stats['overall_rate']:.1%}")
+
+    u = stats["usage"]
+    print("\n" + "=" * 72)
+    print("延迟与成本（每轮 = 一次玩家输入触发的全部 LLM 调用之和）")
+    print("=" * 72)
+    print(f"延迟 P50 {u['latency_p50']:.0f}ms  P95 {u['latency_p95']:.0f}ms  "
+          f"均值 {u['latency_mean']:.0f}ms（{u['latency_samples']} 个样本）")
+    print(f"token 总量 {u['tokens_total']}，每轮均值 {u['tokens_per_turn_mean']:.0f}")
+    print(f"成本上限 ¥{u['cost_upper_cny']:.4f}"
+          f"（全部 token 按输出价 ¥{PRICE_OUT_PEAK}/M 估，真实账单更低）")
+
+
+def save_json(results: list, stats: dict, path: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    payload = {
+        "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "judge": None,
+        "scenes": results,
+        **stats,
+    }
+    try:
+        from scripts.judge import JUDGE_META
+        payload["judge"] = JUDGE_META
+    except Exception:                       # noqa: BLE001 — 没装判官也能存客观锚结果
+        pass
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    print(f"\n原始结果已存：{path}")
+
+
+def main(repeat: int = REPEAT, only: str | None = None):
+    """跑批循环：每场景跑 repeat 次 → 判定 → 分场景/分桶汇总 → 存 JSON。
 
     【scene 在哪"设定"】scene 没有单独的赋值语句，它是本函数的**循环变量**：
     名字诞生于下面 `for scene in SCENES:` 那一行，每循环一圈被重新装进一个
-    场景字典（第 1 圈 = C3 那个字典，第 2 圈 = D1，……）。
+    场景字典（第 1 圈 = 第一个场景，第 2 圈 = 第二个，……）。
         for scene in SCENES:        ← 等价于 scene = SCENES[0]，再 = SCENES[1]……
-            ...
     SCENES 里那些字典本身是"无名氏"——直接被塞进列表，从没赋值给变量；
     名字是 for 取出来用的那一刻才临时起的。文件里另外两处也叫 scene 的
     （run_scene 的参数、断言函数的参数）是各自独立的局部名，靠"传值"联系
@@ -491,21 +794,59 @@ def main():
     （2026-09-10 实测：C2 场景 search_lore 被空参数调用触发 pydantic 校验失败，
       未加隔离时整批崩溃，后面的场景全跑不到。）
     """
-    passed = 0
-    for scene in SCENES:
-        try:
-            scene = run_scene(scene)
-            fn = scene["assert_"]
-            ok, detail = fn(scene)
-        except Exception as e:
-            # pydantic 校验失败是多行输出，压成一行才能进单行报告
-            msg = " ".join(str(e).split())
-            ok, detail = False, f"执行异常：{type(e).__name__}: {msg[:160]}"
-        mark = "PASS" if ok else "FAIL"
-        print(f"[{mark}] {scene['id']} {scene['name']}：{detail}")
-        passed += 1 if ok else 0
-    print(f"\n通过 {passed}/{len(SCENES)}")
+    scenes = SCENES
+    if only:
+        wanted = {x.strip() for x in only.split(",") if x.strip()}
+        scenes = [s for s in SCENES if s["id"] in wanted]
+        print(f"只跑：{sorted(wanted)}（共 {len(scenes)} 个场景）")
+
+    results = []
+    started = time.perf_counter()
+    for scene in scenes:
+        rec = {
+            "id": scene["id"],
+            "name": scene["name"],
+            "bucket": scene["id"][0],
+            "kind": "judge" if scene.get("judge") else "anchor",
+            "passes": [],
+            "details": [],
+            "errors": [],
+            "latencies": [],       # 每次 repeat 的每轮延迟样本（ms），汇总算 P50/P95
+            "tokens": [],          # 每次 repeat 的每轮 token 样本，汇总算成本
+        }
+        # 场景级判据说明（报告里要能一眼看出"考什么"）
+        rec["expect"] = (scene.get("judge") or getattr(scene.get("assert_"), "__doc__", "") or "").strip().splitlines()[0][:110]
+        if scene.get("needs_review"):
+            rec["needs_review"] = True
+            print(f"[注意] {rec['id']} {rec['name']}：判据里含 [待拍板]，数字仅供参考（原文档自相矛盾）")
+        for r in range(repeat):
+            usage = {"latency_ms": [], "tokens": []}
+            try:
+                ok, detail, is_err, usage = run_once(scene)
+            except Exception as e:      # noqa: BLE001 — 单场景异常不能炸整批
+                msg = " ".join(str(e).split())      # pydantic 多行报错压成一行
+                ok, detail, is_err = False, f"执行异常：{type(e).__name__}: {msg[:160]}", True
+            rec["latencies"] += usage["latency_ms"]
+            rec["tokens"] += usage["tokens"]
+            rec["passes"].append(ok)
+            rec["details"].append(detail)
+            rec["errors"].append(is_err)
+            mark = "PASS" if ok else ("ERR " if is_err else "FAIL")
+            print(f"[{mark}] {rec['id']} {rec['name']} ({r + 1}/{repeat})：{detail}")
+        results.append(rec)
+
+    stats = summarize(results, repeat)
+    print_summary(results, stats)
+    save_json(results, stats, f"data/reports/baseline_{datetime.now():%Y-%m-%d}.json")
+    print(f"总耗时：{time.perf_counter() - started:.0f} 秒")
+    return results, stats
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="评测跑批器")
+    parser.add_argument("--repeat", type=int, default=REPEAT,
+                        help=f"每场景重复次数（默认 {REPEAT}，方案 7.7）")
+    parser.add_argument("--only", type=str, default=None,
+                        help="只跑指定场景，逗号分隔（如 --only C3,D2,A1）")
+    args = parser.parse_args()
+    main(repeat=args.repeat, only=args.only)
