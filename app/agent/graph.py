@@ -136,11 +136,20 @@ def build_context(state: GraphState) -> str:
 def langchain_to_openai(t) -> dict:
     """接口适配：LangChain 工具对象 → OpenAI tools 参数格式。
 
-    适配层的坑（9/7 实战）：LangChain 对"无参数工具"生成的 schema 是 type:null，
-    而 OpenAI 协议要求参数 schema 必须是 type:object（无参数就空对象）。
-    这里做了兼容：非 object 一律换成空对象 schema。
+    适配层的坑（9/7 实战 + 9/11 跑批定位）：
+    ① LangChain 对"无参数工具"生成的 schema 是 type:null，而 OpenAI 协议要求
+       参数 schema 必须是 type:object（无参数就空对象）。
+    ② **真 schema 要从 `t.tool_call_schema` 取，不能从 `t.args` 取。**
+       `t.args` 只是 properties 映射（实测 tool_update_quest 得到
+       `{'clue': {...}}`——**没有 `type` 键**），所以下面那句
+       `params.get("type") != "object"` 对每个工具都恒真 →
+       真参数整个被换成空对象 → LLM 看不到任何参数名，只能猜（实测被猜成
+       lead / reason）或干脆不调工具。
+       9/11 基线里 5 个失败场景（C2/D2/D3/D4/D6）全部源于此。
     """
-    params = t.args
+    schema = t.tool_call_schema.model_json_schema()
+    # 只留 OpenAI 认的三键（schema 里还有 title/description 等，多余字段不必下发）
+    params = {k: schema[k] for k in ("type", "properties", "required") if k in schema}
     if params.get("type") != "object":
         params = {"type": "object", "properties": {}}
     return {
