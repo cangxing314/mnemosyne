@@ -35,7 +35,8 @@ def main() -> None:
         result = app.invoke({
             "player_id": player_id,
             "user_message": user_message,
-            "turn": turn_count,
+            "turn": 0,                 # 本轮工具调用次数（每轮归零，防死循环用）
+            "round_no": turn_count,    # 玩家第几轮对话（记忆 source_turn / 日志轮次用）
             "used_tools": [],
             "history": "\n".join(history[-8:]),
         })

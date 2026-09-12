@@ -56,6 +56,8 @@ class GraphState(TypedDict):
     act 填：tool_result（工具执行结果）
     respond 填：npc_reply（老陈的最终回复）
     turn 用于 ReAct 防循环（本轮调了几次工具，每轮归零）。
+    round_no 是"玩家第几轮对话"，只用于记忆的 source_turn 和 turn_log 的轮次——
+    跟 turn 不是一个概念，别混用（CLI 曾把轮次填进 turn，导致第 3 轮后工具被禁）。
     llm_ms / llm_tokens：本轮所有 LLM 调用的耗时与 token 累计（decide+act+respond+
     reflect 各自往上加），由 reflect 写进 turn_log 的 latency_ms/tokens 两列——
     D9 报告的 P50/P95 延迟与单场景成本取的就是这两个数。
@@ -63,6 +65,7 @@ class GraphState(TypedDict):
     player_id: int
     user_message: str
     turn: int
+    round_no: int
     history: str
     world_snapshot: dict
     memories_text: str
@@ -293,7 +296,7 @@ def reflect(state: GraphState) -> dict:
         for f in facts:
             new_mem = supersede(session, user_id=str(state["player_id"]), key=f["key"],
                                 content_raw=f["content_raw"], kind=f["kind"],
-                                source_turn=state["turn"])
+                                source_turn=state.get("round_no", 0))
             index_memory(new_mem)
 
     # 规则引擎：玩家的行为 → 信任值自动调整（红线 2 闭环）。
@@ -305,7 +308,7 @@ def reflect(state: GraphState) -> dict:
     # 运行痕迹：把这轮发生了什么记进日志（评测的"眼睛"——只记录不改业务）
     log_turn(
         player_id=state["player_id"],
-        turn=state["turn"],
+        turn=state.get("round_no", 0),
         user_message=state["user_message"],
         npc_reply=state.get("npc_reply", ""),
         tool_name=state.get("used_tool"),
