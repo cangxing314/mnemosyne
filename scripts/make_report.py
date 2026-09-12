@@ -1,13 +1,12 @@
-"""基线报告生成器（D9）—— 把跑批器的 JSON 结果渲染成人读的 Markdown。
+"""基线报告生成器 —— 把跑批器的 JSON 结果渲染成人读的 Markdown。
 
-为什么单独一个脚本：报告要能**复现**。手写一份 Markdown 会随代码变化而失真，
-而 D10 要做"改进前后对比"，必须能从两份 JSON 机械地生成两份可比的报告。
+单独一个脚本是为了**可复现**：D10 要做"改进前后对比"，必须能从两份 JSON 机械地
+生成两份可比的报告；手写一份会随代码变化而失真。
 
 跑法（项目根目录）：
   .venv\\Scripts\\python.exe scripts/make_report.py                      ← 取 data/reports 里最新的 JSON
-  .venv\\Scripts\\python.exe scripts/make_report.py data/reports/baseline_2026-09-11.json -o docs/D9-基线报告.md
-
-产物默认写到跟 JSON 同名的 .md（放在 docs/ 下便于进版本库——data/reports/ 是 gitignore 的）。
+  .venv\\Scripts\\python.exe scripts/make_report.py data/reports/x.json -o docs/report.md
+产物默认写到跟 JSON 同名的 .md。
 """
 import argparse
 import json

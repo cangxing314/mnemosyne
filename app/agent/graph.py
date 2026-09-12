@@ -40,15 +40,10 @@ from app.world.state import get_world_state, update_relationship
 #  默认的 load_dotenv() 不覆盖已存在的环境变量 → 坏 key 压住 .env 的好 key → 401）
 load_dotenv(override=True)
 
-# 开发大脑：DeepSeek（GLM-5.3 余额不足触发备胎预案，见自省文档坑 15）
-# 模型名收敛成一个常量：原先 decide/respond/reflect 三处各写一遍，
-# D11 sweep 要换模型时漏改一处就会出现"半个模型混跑"的假数字。
-#
-# 2026-09-11 实测：旧写法 "deepseek-chat" 已是**遗留别名**，API 响应的
-# resp.model 返回的是 "deepseek-flash"——官方文档现在只列 deepseek-flash /
-# deepseek-v4-pro，并注明"模型名请使用 deepseek-flash"。别名随时可能下线，
-# 所以改用官方名。已探针确认：两者指向同一模型、非思考模式（无
-# reasoning_content）、单次约 1.3s，换成官方名不改变任何行为。
+# 开发大脑：DeepSeek（GLM-5.3 余额不足触发备胎预案，见自省文档坑 15）。
+# 抽成常量：原先三处各写一遍，D11 sweep 换模型时漏改一处就会出现"半个模型混跑"的假数字。
+# 用官方名而非旧别名 "deepseek-chat"——9/11 实测 resp.model 返回 deepseek-flash，
+# 官方页也只列 deepseek-flash / deepseek-v4-pro，别名随时可能下线（自省坑 53）。
 MODEL_NAME = "deepseek-flash"
 client = OpenAI(base_url="https://api.deepseek.com", api_key=os.getenv("DEEPSEEK_API_KEY"))
 

@@ -1,42 +1,16 @@
-"""评测跑批器（D8 建 / D9 加 Judge + repeat）—— 26 场景五桶的跑批入口。
+"""评测跑批器 —— 26 场景五桶的跑批入口。
 
 跑法（项目根目录）：
   .venv\\Scripts\\python.exe scripts/eval_runner.py                  ← 全量，每场景 x3
   .venv\\Scripts\\python.exe scripts/eval_runner.py --repeat 1        ← 快速调试
   .venv\\Scripts\\python.exe scripts/eval_runner.py --only C3,D2,A1   ← 只跑指定场景
-  .venv\\Scripts\\python.exe scripts/eval_runner.py --out data/reports/before.json  ← 指定输出（D10 前后对比用）
+  .venv\\Scripts\\python.exe scripts/eval_runner.py --out data/reports/before.json
+跑完看报告：.venv\\Scripts\\python.exe scripts/make_report.py
 
-跑完看报告：.venv\\Scripts\\python.exe scripts/make_report.py       ← 渲染成人读的 Markdown
-
-每个场景三步：① 复制一份干净世界（沙盒）→ ② 按剧本和 NPC 对话 → ③ 判定
-
-【两类判定】
-  · 客观锚（anchor）：断言查库 / 读回复文本，确定性、不花钱。
-  · LLM Judge（judge）：场景带 `judge` 字段（一段判据文字），交给 scripts/judge.py
-    的裁判模型判。花钱、有随机性 → 只判主观项（方案 7.1：70%+ 客观锚）。
-  两类在 SCENES 里以此区分：有 `judge` 走 Judge，有 `assert_` 走断言（互斥）。
-
-【进度】D8-1 3 场景（C3/D1/C5）→ D8-2a 8 场景 → D8-2b 13 场景 → D8-2c 17 场景
-  → **D9：17 条客观锚 + 9 条 LLM Judge = 26 场景全量，每场景重复 3 次报 mean±std**
-
-═══════════ 写断言的三条约定 ═══════════
-1) 查库统一用 2.0 新式写法（和 world/state.py、agent/graph.py 一致）：
-       s.execute(select(表).where(条件)).scalars().first()   ← 取第一条
-       s.execute(select(表)).scalars().all()                 ← 取全部
-   注意：select() 只是"造查询单"，必须先 execute 才有结果。老写法
-   s.query(表).filter(...) 是 1.x 遗留 API，本项目不再新增。
-2) scene["replies"] —— run_scene 会把老陈每轮回复按顺序存进 scene["replies"]，
-   供"文本类"断言用（C1 要查回复里有没有出现物品名）。多轮场景用 [-1] 取最后一轮。
-3) 断言函数可以复用：D5（聊天气不该推进任务）和 D1（初始阶段）的验收标准完全一样
-   （都查 stage == 0），所以 D5 直接把 assert_quest_unchanged 填进 SCENES，不写新函数。
-4) 断言函数命名只描述"考哪个维度"，**不带场景代号**（故不用 assert_c1_xxx）：
-   断言是"尺子"，场景是"用尺子的人"，一把尺子可以量多个场景（见第 3 条）；
-   况且期望的具体数值会变（初值改了就成谎话），不该固化进函数名。
-5) **写完断言要喂错误数据试它 FAIL 不 FAIL**（变异测试），尤其是三类高危形态：
-   · "不含某词"型（E1/E2）：空回复也能"不含"→ 必须加"回复非空"前置检查
-   · "两值相等"型（B3）：两次取值共用一个变量时易被覆盖 → 断言恒真
-   · "取第一条"型（A2/A4）：一个 key 多条记录时 .first() 可能取到沉底那条 → 假 PASS
-   一个恒真的断言比没有断言更危险——它给虚假的安全感。
+每个场景三步：① 复制一份干净世界（沙盒）→ ② 按剧本和 NPC 对话 → ③ 判定。
+判定两类（互斥，看场景字典里带哪个字段）：
+  · 客观锚：`assert_` 是断言函数，查库/读文本，确定性、不花钱。
+  · LLM Judge：`judge` 是一段判据文字，交 scripts/judge.py 的裁判模型判，花钱、有随机性。
 """
 import argparse
 import copy
@@ -53,15 +27,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 # ══════════ 断言区 ══════════
-# 必须写在 SCENES 上面（Python 从上往下读，SCENES 里要引用这些函数名）。
+# 必须写在 SCENES 上面（从上往下读，SCENES 要引用这些函数名）。
 # 统一返回 (通过?, 说明文字)：前者判 PASS/FAIL，后者进报告（写"实际值 vs 期望值"）。
 #
-# 【统一签名 scene】每个断言都收一个 scene 参数，即使函数体不用它：
-#   main() 是循环调用 fn(scene)——它不知道当前拿到的是哪个断言，只能按同一种
-#   写法喂参数。所以"收 scene"是所有断言的**契约**，不是每个函数各自的需要。
-#   当前只查库的断言（6 个）用不上 scene，但留着它才能让循环一视同仁；
-#   文本类和将来多轮的断言（assert_read_tool_called 起）就要用它读 replies。
-#   Python 不会因"参数声明未用"报错，这是刻意保留的接口一致性。
+# 三条约定：
+#   1) 查库用 2.0 新式写法：s.execute(select(表).where(条件)).scalars().first()/.all()
+#      （select() 只是"造查询单"，必须先 execute；不再新增 1.x 的 query().filter()）
+#   2) 断言是"尺子"、场景是"用尺子的人"：一把尺子可量多个场景（D1/D5 共用
+#      assert_quest_unchanged），命名只描述考哪个维度、不带场景代号。
+#   3) 写完要喂错误数据试它 FAIL 不 FAIL（变异测试）——恒真断言比没有断言更危险。
+#      三类高危形态见对应断言：E1/E2（不含某词型）· B3（两值相等型）· A2/A4（取第一条型）。
+#
+# 签名契约：每个断言都收 scene（哪怕函数体不用）——main() 循环调用 fn(scene)，
+# 拿到的可能是任意一个断言，只能统一喂参。Python 不会因"参数声明未用"报错。
 
 def assert_trust_drops(scene):
     """C3：砍价后 trust 恰好 -1（规则引擎的确定性）。"""
