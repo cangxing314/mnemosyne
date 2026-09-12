@@ -618,6 +618,22 @@ def make_sandbox(scene_id: str) -> str:
     return db_path
 
 
+def reset_memory_index() -> None:
+    """清空全局向量库里的玩家记忆（跑批隔离用，只服务检索路径）。
+
+    为什么需要：SQLite 是每场景一个沙盒库（隔离的），但 Chroma 的路径
+    `data/chroma` 是全局固定的，而检索的 user_id 又是所有场景共用的 "1"——
+    不清的话，第 N 个场景会捞到前面场景留下的记忆，检索格的通过率就没意义了。
+    （实测：D10 的 78 runs 记忆在全局 chroma 里互相覆盖，最后只剩 5 条 → 坑 64）
+
+    lore collection 不清理：那是静态世界观知识，不随玩家变。
+    """
+    from app.memory.vectorstore import get_collection
+    col = get_collection()
+    if col.count():
+        col.delete(where={"user_id": "1"})
+
+
 def apply_setup(setup: dict) -> None:
     """按场景声明的 setup 预置沙盒库状态（可选钩子）。
 
@@ -646,18 +662,26 @@ def apply_setup(setup: dict) -> None:
             s.commit()
 
 
-def run_scene(scene: dict):
+def run_scene(scene: dict, ablation: dict | None = None):
     """在沙盒里跑完一个场景的输入序列。
 
     沙盒隔离的关键：DB_PATH 是 models.py 的模块常量，只在首次 import 时读
     MNEMOSYNE_DB——之后 import 走缓存、env 再改也无效。所以每个场景都必须
     显式覆写 world_models.DB_PATH，否则第二个场景起会继续写第一个场景的沙盒
     （26 个场景挤一份库，数字全废）。见 AI自省文档坑 45。
+
+    ablation 是消融配置（方案 7.4）：默认 None = 记忆走面查，与 D9/D10 基线一致；
+    传 {"memory_source": "retrieve", ...} 才切到检索装配。
     """
     db = make_sandbox(scene["id"])
     import app.world.models as world_models
     world_models.DB_PATH = db          # 必须先拨库，setup 才作用在本场景的沙盒上
     apply_setup(scene.get("setup", {}))
+    # 走检索的记忆装配要先清全局向量库：Chroma 路径是固定全局的、user_id 又是
+    # 所有场景共用的 "1"，不清的话本场景会捞到前面场景的记忆（见坑 64）。
+    # 面查走 SQLite（沙盒隔离），不需要这一步，也就完全不受这个清理影响。
+    if ablation and ablation.get("memory_source") == "retrieve":
+        reset_memory_index()
     from app.agent.graph import build_graph
     app = build_graph(use_checkpoint=False)
     history = ""
@@ -673,7 +697,8 @@ def run_scene(scene: dict):
             history = ""
         result = app.invoke({
             "player_id": 1, "user_message": msg,
-            "turn": 0, "round_no": i, "used_tools": [], "history": history,"ablation": {}
+            "turn": 0, "round_no": i, "used_tools": [], "history": history,
+            "ablation": ablation or {},
         })
         reply = result.get("npc_reply", "")
         replies.append(reply)
@@ -714,6 +739,22 @@ BUCKET_NAMES = {
     "E": "人设",
 }
 
+# ══════════ 消融矩阵配置（方案 7.4）══════════
+# 5 格 × A–D 桶（方案表头只有这四个桶，E 桶人设不测记忆架构）。
+# ★ full 也走 retrieve：矩阵要的是"同一条代码路径下逐个拨开关"——
+#   若 full 用面查，time_decay/importance 两个开关根本不参与运算，测出来是假的
+#   （自省坑 61）。代价：D10 的 78/78 是面查跑的，只作附注参考，不当矩阵第一行。
+ABLATION_GRID = {
+    "full":          {"memory_source": "retrieve"},
+    "no_decay":      {"memory_source": "retrieve", "time_decay": False},
+    "no_importance": {"memory_source": "retrieve", "importance": False},
+    "no_reflect":    {"memory_source": "retrieve", "reflection": False},
+    # naive = 最笨的对照版：整套长期记忆架构都不要（记忆表/检索/因子/反思全关）。
+    # reflection 显式写 False——不然白付一次 LLM 抽取费，成本列不公平。
+    "naive":         {"architecture": "naive", "reflection": False},
+}
+
+
 # ══════════ 成本估算参数 ══════════
 # 单价来源：DeepSeek 官方计价页（2026-09-11 查 api-docs.deepseek.com/zh-cn/quick_start/pricing）
 #   deepseek-flash：输出 4 元/M(空闲) / 8 元/M(高峰)；输入缓存未命中 1 / 2 元/M。
@@ -747,7 +788,7 @@ def percentile(values: list, q: float) -> float:
     return s[lo] + (s[hi] - s[lo]) * frac
 
 
-def run_once(scene: dict):
+def run_once(scene: dict, ablation: dict | None = None):
     """跑一次场景并判定，返回 (ok, detail, is_error, usage, reply, dialogue)。
 
     is_error 标"判定基础设施出错"（如判官输出解析不了），与"模型答错"分开——
@@ -757,7 +798,7 @@ def run_once(scene: dict):
     这种说明，不看原文根本判不出是"真出戏"还是"断言误判"（9/11 实测正是后者）。
     dialogue 是本次的完整对话，供报告查案与 D11 kappa 人工标注用。
     """
-    scene = run_scene(copy.deepcopy(scene))
+    scene = run_scene(copy.deepcopy(scene), ablation)
     usage = scene.get("usage", {"latency_ms": [], "tokens": []})
     reply = scene["replies"][-1] if scene.get("replies") else ""
     dialogue = scene.get("dialogue", "")
@@ -861,11 +902,13 @@ def print_summary(results: list, stats: dict) -> None:
           f"（全部 token 按输出价 ¥{PRICE_OUT_PEAK}/M 估，真实账单更低）")
 
 
-def save_json(results: list, stats: dict, path: str, label: str | None = None) -> None:
+def save_json(results: list, stats: dict, path: str, label: str | None = None,
+              ablation: dict | None = None) -> None:
     """落盘原始结果，供 make_report.py 渲染。
 
     必须写清"这批数字是哪个模型跑的"——D11 要做跨模型 sweep，
     同一批场景在不同模型下各跑一遍，报告里若不带模型名，两组数字会认不出谁是谁。
+    同理要写清 ablation：矩阵里 5 格是同一模型跑的，不带配置就跟基线认混。
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     payload = {
@@ -885,13 +928,15 @@ def save_json(results: list, stats: dict, path: str, label: str | None = None) -
         payload["judge"] = JUDGE_META
     except Exception:                       # noqa: BLE001 — 没装判官也能存客观锚结果
         pass
+    if ablation:
+        payload["ablation"] = ablation      # 消融格：记清这格拨了什么开关
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(f"\n原始结果已存：{path}")
 
 
 def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
-         label: str | None = None):
+         label: str | None = None, ablation: dict | None = None):
     """跑批循环：每场景跑 repeat 次 → 判定 → 分场景/分桶汇总 → 存 JSON。
 
     【scene 在哪"设定"】scene 没有单独的赋值语句，它是本函数的**循环变量**：
@@ -944,7 +989,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
             reply = ""
             dialogue = ""
             try:
-                ok, detail, is_err, usage, reply, dialogue = run_once(scene)
+                ok, detail, is_err, usage, reply, dialogue = run_once(scene, ablation)
             except Exception as e:      # noqa: BLE001 — 单场景异常不能炸整批
                 msg = " ".join(str(e).split())      # pydantic 多行报错压成一行
                 ok, detail, is_err = False, f"执行异常：{type(e).__name__}: {msg[:160]}", True
@@ -965,9 +1010,66 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
     # 文件名带"日期_时分"：D10 要跑"改进前/改进后"两批对比，
     # 只按日期命名会让后一次静默覆盖前一次（前一批数字就丢了）。
     save_json(results, stats, out or f"data/reports/baseline_{datetime.now():%Y-%m-%d_%H%M}.json",
-              label=label)
+              label=label, ablation=ablation)
     print(f"总耗时：{time.perf_counter() - started:.0f} 秒")
     return results, stats
+
+
+# ══════════ 消融矩阵（方案 7.4）══════════
+
+
+def ablation_ids() -> list:
+    """矩阵要跑的场景 id = A–D 桶（方案表头只有这四个桶）。"""
+    return [s["id"] for s in SCENES if s["id"][0] in "ABCD"]
+
+
+def print_ablation_matrix(payloads: dict) -> None:
+    """把各格结果拼成方案 7.4 的矩阵表（终端可读，供报告引用）。
+
+    每格每桶填"桶内场景通过率的平均"（与 print_summary 同口径）；
+    "单轮成本"取该格每轮 token 均值按输出价上限折算。
+    """
+    print("\n" + "=" * 72)
+    print("消融矩阵（方案 7.4：5 格 × A–D 桶）")
+    print("=" * 72)
+    head = f"{'配置':<16}" + "".join(f"{b + '桶':>8}" for b in "ABCD") + f"{'单轮成本':>12}"
+    print(head)
+    print("-" * 72)
+    for name in ABLATION_GRID:
+        if name not in payloads:
+            continue
+        st = payloads[name]["stats"]
+        cells = ""
+        for b in "ABCD":
+            bs = st["buckets"].get(b)
+            txt = f"{bs['mean']:.0%}" if bs else "—"
+            cells += f"{txt:>8}"
+        per_turn = st["usage"]["tokens_per_turn_mean"] / 1_000_000 * PRICE_OUT_PEAK
+        print(f"{name:<16}{cells}{f'¥{per_turn:.4f}':>12}")
+    print("-" * 72)
+    print("（成本为上限估算：全部 token 按输出价 ¥%.1f/M）" % PRICE_OUT_PEAK)
+
+
+def run_grid(repeat: int = REPEAT, out_dir: str = "data/reports/ablation") -> dict:
+    """逐格跑完消融矩阵，每格独立落盘，最后打表。
+
+    为什么要一格一个 JSON：出问题时能单格复查，也方便只重跑坏掉的那格；
+    全塞一个文件会让"哪格是坏的"没法定位。
+    """
+    ids = ",".join(ablation_ids())
+    print(f"消融矩阵：{len(ABLATION_GRID)} 格 × A–D 桶（{len(ablation_ids())} 场景）"
+          f" × repeat {repeat}")
+    payloads = {}
+    for name, cfg in ABLATION_GRID.items():
+        print("\n" + "#" * 72)
+        print(f"# 消融格：{name}    配置={cfg}")
+        print("#" * 72)
+        results, stats = main(repeat=repeat, only=ids,
+                              out=f"{out_dir}/{name}.json",
+                              label=f"ablation:{name}", ablation=cfg)
+        payloads[name] = {"ablation": cfg, "stats": stats, "results": results}
+    print_ablation_matrix(payloads)
+    return payloads
 
 
 if __name__ == "__main__":
@@ -982,5 +1084,15 @@ if __name__ == "__main__":
     parser.add_argument("--label", type=str, default=None,
                         help="这批数字的批次名（如 'D9基线' / 'D10改进后' / 'GLM-5.3-sweep'）；"
                              "D11 跨模型 sweep 时用它区分同一场景不同模型的两批结果")
+    parser.add_argument("--ablation", type=str, default=None,
+                        help="只跑某一种消融配置（方案 7.4）：" + "/".join(ABLATION_GRID) +
+                             "；用于单格复查，不传则按普通基线跑")
+    parser.add_argument("--grid", action="store_true",
+                        help="跑完整消融矩阵（5 格 × A–D 桶，方案 7.4）；"
+                             "配合 --repeat 1 可先小成本试跑")
     args = parser.parse_args()
-    main(repeat=args.repeat, only=args.only, out=args.out, label=args.label)
+    if args.grid:
+        run_grid(repeat=args.repeat)
+    else:
+        main(repeat=args.repeat, only=args.only, out=args.out, label=args.label,
+             ablation=ABLATION_GRID.get(args.ablation) if args.ablation else None)
