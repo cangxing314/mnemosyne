@@ -113,7 +113,7 @@ def build_context(state: GraphState) -> str:
     items_text = "、".join(
         f"{i['item_name']}({i['holder']})" for i in world_snapshot["inventory"]
     )
-    return f"""【最近的对话】
+    ctx = f"""【最近的对话】
 {state.get("history", "")}
 
 【世界状态】
@@ -126,6 +126,10 @@ def build_context(state: GraphState) -> str:
 
 【本轮相关的镇上知识】
 {state["lore_text"]}"""
+    tool_result = state.get("tool_result", "")
+    if tool_result:
+        ctx += "\n\n【工具返回】\n" + tool_result
+    return ctx
 
 
 def langchain_to_openai(t) -> dict:
@@ -220,9 +224,6 @@ def respond(state: GraphState) -> dict:
     state["tool_result"] 会 KeyError——GraphState 声明字段 ≠ 字段有值。
     """
     context = build_context(state)
-    tool_result = state.get("tool_result", "")
-    if tool_result:
-        context += "\n\n【工具返回】\n" + tool_result
     user_content = context + "\n\n【玩家本轮的话】\n" + state["user_message"]
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT},
