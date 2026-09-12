@@ -6,7 +6,8 @@
 跑法（项目根目录）：
   .venv\\Scripts\\python.exe scripts/make_report.py                      ← 取 data/reports 里最新的 JSON
   .venv\\Scripts\\python.exe scripts/make_report.py data/reports/x.json -o docs/report.md
-产物默认写到跟 JSON 同名的 .md。
+  .venv\\Scripts\\python.exe scripts/make_report.py 新.json --compare 旧.json -o docs/对比.md
+产物默认写到跟 JSON 同名的 .md。`--compare` 追加「前后对比」章节（D10 / D11 用）。
 """
 import argparse
 import json
@@ -34,8 +35,83 @@ def rate_cell(rec: dict) -> str:
     return f"⚠️ {k}/{n}（flaky）"
 
 
-def render(payload: dict) -> str:
-    """payload 是 eval_runner.save_json 写出的那个 dict。"""
+def scene_index(payload: dict) -> dict:
+    """按场景 id 建索引：id -> (通过数, 总数)。"""
+    return {r["id"]: (sum(r["passes"]), len(r["passes"])) for r in payload["scenes"]}
+
+
+def compare_section(cur: dict, base: dict) -> list:
+    """「前后对比」章节：把两份跑批 JSON 摆在一起比。
+
+    D10 改进前后、D11 跨模型 sweep 都用这段——同一套逻辑出可复现的数字，不手抄。
+    先做可比性自检（模型/判官/重复次数），不一致就显式警告：
+    数字能不能比是事实问题，不能让读者自己想。
+    """
+    out = []
+    add = out.append
+    add(f"## 六、前后对比（{base.get('label') or '对比批'} → {cur.get('label') or '本批'}）")
+    add("")
+    warns = []
+    if base.get("model") != cur.get("model"):
+        warns.append(f"被评模型不同：`{base.get('model')}` vs `{cur.get('model')}`")
+    bj, cj = base.get("judge") or {}, cur.get("judge") or {}
+    if (bj.get("model"), bj.get("temperature")) != (cj.get("model"), cj.get("temperature")):
+        warns.append(f"判官不同：`{bj.get('model')}` vs `{cj.get('model')}`")
+    if base.get("repeat") != cur.get("repeat"):
+        warns.append(f"重复次数不同：{base.get('repeat')} vs {cur.get('repeat')}")
+    if warns:
+        add("> ⚠️ **两批数字不可直接比**：")
+        for w in warns:
+            add(f"> - {w}")
+        add("")
+
+    b_t, b_n = base["total_pass"], base["total_runs"]
+    c_t, c_n = cur["total_pass"], cur["total_runs"]
+    add(f"**总体：{b_t}/{b_n} = {base['overall_rate']:.1%} → {c_t}/{c_n} = "
+        f"{cur['overall_rate']:.1%}（{c_t - b_t:+d} 题）**")
+    add("")
+
+    add("| 桶 | 含义 | 对比批 | 本批 | 变化 |")
+    add("|---|---|---|---|---|")
+    for key, b in base["buckets"].items():
+        c = cur["buckets"].get(key)
+        if not c:
+            continue
+        delta = c["mean"] - b["mean"]
+        flag = "" if abs(delta) < 1e-9 else (" 🔼" if delta > 0 else " 🔽")
+        add(f"| {key} | {b['name']} | {b['mean']:.0%} ± {b['std']:.0%} | "
+            f"{c['mean']:.0%} ± {c['std']:.0%} | {delta:+.0%}{flag} |")
+    add("")
+
+    base_idx, cur_idx = scene_index(base), scene_index(cur)
+    changed = []
+    for sid, (ct, cn) in cur_idx.items():
+        bt, bn = base_idx.get(sid, (0, 0))
+        if (ct, cn) != (bt, bn):
+            changed.append((sid, bt, bn, ct, cn))
+    if changed:
+        add("**通过率有变化的场景：**")
+        add("")
+        add("| 场景 | 对比批 | 本批 | 变化 |")
+        add("|---|---|---|---|")
+        for sid, bt, bn, ct, cn in changed:
+            add(f"| {sid} | {bt}/{bn} | {ct}/{cn} | {ct - bt:+d} |")
+        add("")
+    else:
+        add("所有场景的通过率都与对比批一致。")
+        add("")
+    add(f"其余 {len(cur_idx) - len(changed)} 个场景持平；本批共 {len(cur_idx)} 个场景。")
+    add("")
+    add("> 对比批的数字读自它的 JSON（未重跑）；要看对比批的全貌，读那一批自己的报告。")
+    add("")
+    return out
+
+
+def render(payload: dict, compare: dict | None = None) -> str:
+    """payload 是 eval_runner.save_json 写出的那个 dict。
+
+    compare 传另一批的 payload 时，报告末尾追加「前后对比」章节。
+    """
     stats = payload["usage"]
     overall = payload["overall_rate"]
     lines = []
@@ -91,6 +167,7 @@ def render(payload: dict) -> str:
     add("")
     if not failed:
         add("（无——全部场景都满分）")
+        add("")
     else:
         for rec in failed:
             add(f"**{rec['id']} {rec['name']}**（{rate_cell(rec)}）")
@@ -138,6 +215,8 @@ def render(payload: dict) -> str:
     add("   详见 `docs/AI自省与项目注意事项.md` 坑 52（工具参数 schema 被换成空对象 → 写工具全线失败）")
     add("   与坑 55（ReAct 回环没接上 → 同一轮可能重复调工具）。D10 修完要重跑同一批对比。")
     add("")
+    if compare:
+        lines.extend(compare_section(payload, compare))
     return "\n".join(lines)
 
 
@@ -153,6 +232,9 @@ def main():
     parser.add_argument("--model", default=None,
                         help="覆盖被评模型名（旧版跑批 JSON 缺 model 字段时用它补，"
                              "值应从沙盒 turn_log 取证，别凭印象填）")
+    parser.add_argument("--compare", default=None,
+                        help="另一批 baseline_*.json 的路径；给出则在报告末尾追加「前后对比」"
+                             "章节（D10 改进前后 / D11 跨模型 sweep 都用它）")
     args = parser.parse_args()
 
     src = Path(args.json_path) if args.json_path else latest_json()
@@ -161,7 +243,10 @@ def main():
         payload["label"] = args.label
     if args.model:
         payload["model"] = args.model
-    md = render(payload)
+    compare = None
+    if args.compare:
+        compare = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+    md = render(payload, compare=compare)
 
     out = Path(args.out) if args.out else src.with_suffix(".md")
     out.parent.mkdir(parents=True, exist_ok=True)
