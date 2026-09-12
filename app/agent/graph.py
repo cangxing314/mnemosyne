@@ -281,11 +281,12 @@ def reflect(state: GraphState) -> dict:
     # 本轮累计（decide/respond 已经各自加过自己那份，这里续上 reflect 的）
     acc = {"llm_ms": state.get("llm_ms", 0) + elapsed_ms,
            "llm_tokens": state.get("llm_tokens", 0) + used_tokens}
-    text = resp.choices[0].message.content
-    text = text.strip()
-    if text.startswith("```"):
-        lines = text.split("\n")
-        text = "\n".join(lines[1:-1]).strip()   # 去掉首行 ```json 和末行 ```
+    text = (resp.choices[0].message.content or "").strip()
+    # 模型爱加前言后语（"好的，结果如下："）或代码围栏——只截 JSON 数组本体。
+    # 直接 json.loads 会失败，那整轮记忆就白丢了（9/12 实测出现 2 次）。
+    lo, hi = text.find("["), text.rfind("]")
+    if lo != -1 and hi > lo:
+        text = text[lo:hi + 1]
 
     try:
         facts = json.loads(text)
