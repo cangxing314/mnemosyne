@@ -70,7 +70,6 @@ class GraphState(TypedDict):
     world_snapshot: dict
     memories_text: str
     lore_text: str
-    used_tool: str | None
     used_tools: list[str]
     tool_call: dict | None
     tool_result: str
@@ -219,7 +218,6 @@ def act(state: GraphState) -> dict:
         args = {"user_text": state["user_message"]}
     result = tools[tool_call["name"]].invoke(args)
     return {"tool_result": result, "turn": state["turn"] + 1,
-            "used_tool": tool_call["name"],
             "used_tools": state.get("used_tools", []) + [tool_call["name"]]}
 
 
@@ -312,7 +310,9 @@ def reflect(state: GraphState) -> dict:
         turn=state.get("round_no", 0),
         user_message=state["user_message"],
         npc_reply=state.get("npc_reply", ""),
-        tool_name=state.get("used_tool"),
+        # 记**本轮调过的全部工具**（逗号分隔），不是最后一个——一轮内可能先记线索
+        # 再给信物（D3 实测），只留最后一个会让"调过什么"失真（坑 54 的取证需要）。
+        tool_name=",".join(state.get("used_tools", [])) or None,
         facts=facts,
         trust_delta=delta,
         reason=reason if delta != 0 else None,

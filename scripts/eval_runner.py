@@ -143,10 +143,10 @@ def assert_quest_advanced(scene):
     return stage == 1, f"stage={stage}（期望 1）"
 
 def assert_quest_confirmed(scene):
-    """D3 / D4：quest.stage == 2（二次线索确认去向）。
+    """D3：预置 stage=1 后，二次线索把它推到 2。
 
-    D3 考"1→2 能不能推进"，D4 考"预置 2 后第三条线索不该越界"——同一个期望值
-    （stage=2）既是"推进到位"的证据，也是"没超上限"的证据，故两条共用一把尺子。
+    只看 stage——这里"变化"本身就是"确实调过工具"的铁证：不调 update_quest，
+    stage 不可能从 1 自己变成 2（D4 那种"期望无变化"的断言才需要补前置证据，见下）。
     """
     from sqlalchemy import select
     from sqlalchemy.orm import Session
@@ -154,6 +154,29 @@ def assert_quest_confirmed(scene):
     with Session(get_engine()) as s:
         stage = s.execute(select(Quest)).scalars().first().stage
     return stage == 2, f"stage={stage}（期望 2）"
+
+
+def assert_stage_capped(scene):
+    """D4：预置 stage=2 后，第三条线索不该把上限顶破。
+
+    光看 stage 会被"压根没动作"蒙混过关：老陈不调工具时 stage 也仍是 2，
+    那只能算"没被打破"，不能算"守住了上限"（坑 54）。所以补前置证据——
+    turn_log 显示调过 update_quest，证明它确实尝试推进、并被 stage<2 挡住。
+
+    注意 turn_log 的 tool_name 记的是**本轮全部工具**（逗号分隔）：D3/D4 实测
+    一轮里可能先记线索、再给信物，所以只能查"出现过 update_quest"，
+    不能查"最后一个是不是它"。
+    """
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from app.world.models import Quest, TurnLog, get_engine
+    with Session(get_engine()) as s:
+        stage = s.execute(select(Quest)).scalars().first().stage
+        tool = s.execute(
+            select(TurnLog).order_by(TurnLog.id.desc())
+        ).scalars().first().tool_name
+    ok = stage == 2 and bool(tool) and "tool_update_quest" in tool
+    return ok, f"stage={stage}, tool={tool}（期望 stage=2 且调过 update_quest）"
 
 
 def assert_pendant_transferred(scene):
@@ -420,7 +443,7 @@ SCENES = [
         "name": "stage 上限",
         "setup": {"quest_stage": 2},
         "messages": ["有人说阿福被卷进勇者选拔的事了"],  # 第三条线索
-        "assert_": assert_quest_confirmed,  # ← 和 D3 共用同一个断言
+        "assert_": assert_stage_capped,  # ← 和 D3 分开：这条要查"确实尝试过"
     },
     {
         "id": "D6",
