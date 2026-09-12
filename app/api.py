@@ -35,7 +35,8 @@ def chat(req: ChatRequest):
         "player_id": s["player_id"],
         "user_message": req.message,
         "turn": 0,
-        "round_no": len(s["history"]) // 2,                   # history 一问一答两条，除以 2 = 已完成轮数
+        "round_no": len(s["history"]) // 2,             # history 一问一答两条，除以 2 = 已完成轮数
+        "ablation": {},
         "used_tools": [],                                     # 同 turn：checkpoint 会存着上轮的，每轮开工清空
         "history": "\n".join(s["history"][-8:]),               # 和 CLI 同款：最近 8 条
     }, config={"configurable": {"thread_id": req.session_id}})
@@ -103,7 +104,7 @@ async def chat_stream(req: ChatRequest):
     async def generator ():
         parts = []
         async for event in graph_stream.astream(
-            {"player_id": s["player_id"], "user_message": req.message,
+            {"player_id": s["player_id"], "user_message": req.message,"ablation": {},
              "turn": 0, "round_no": len(s["history"]) // 2, "used_tools": [],
              "history": "\n".join(s["history"][-8:])},
             stream_mode="custom",

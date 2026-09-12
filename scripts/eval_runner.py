@@ -673,7 +673,7 @@ def run_scene(scene: dict):
             history = ""
         result = app.invoke({
             "player_id": 1, "user_message": msg,
-            "turn": 0, "round_no": i, "used_tools": [], "history": history,
+            "turn": 0, "round_no": i, "used_tools": [], "history": history,"ablation": {}
         })
         reply = result.get("npc_reply", "")
         replies.append(reply)

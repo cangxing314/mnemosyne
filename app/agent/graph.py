@@ -33,7 +33,7 @@ from app.agent.tools import make_tools
 from app.agent.trace import log_turn
 from app.memory.models import Memory
 from app.memory.store import supersede
-from app.memory.vectorstore import index_memory, search_lore
+from app.memory.vectorstore import index_memory, search_lore,retrieve
 from app.world.models import get_engine
 from app.world.state import get_world_state, update_relationship
 
@@ -73,6 +73,7 @@ class GraphState(TypedDict):
     memories_text: str
     lore_text: str
     used_tools: list[str]
+    ablation: dict
     tool_call: dict | None
     tool_result: str
     npc_reply: str
@@ -89,12 +90,21 @@ def perceive(state: GraphState) -> dict:
     return 的 dict 会被 LangGraph 合并进 state（只更新列出的字段）。
     """
     world_snapshot = get_world_state(state["player_id"])
-    with Session(get_engine()) as session:
-        memories = session.execute(
-            select(Memory).where(
-                Memory.user_id == str(state["player_id"]),
-                Memory.is_active == True)
-        ).scalars().all()
+    ablation = state.get("ablation") or {}
+    if ablation.get("architecture") == "naive":
+        memories = []  # naive：不要长期记忆
+    elif ablation.get("memory_source") == "retrieve":
+        memories = retrieve(state["user_message"], str(state["player_id"]), k=5,
+    time_decay=ablation.get("time_decay", True),
+    importance=ablation.get("importance", True),
+        )
+    else:
+        with Session(get_engine()) as session:
+            memories = session.execute(
+                select(Memory).where(
+                    Memory.user_id == str(state["player_id"]),
+                    Memory.is_active == True)
+            ).scalars().all()
     memories_text = "\n".join(f"· {m.key}：{m.content_raw}" for m in memories)
     lore_hits = search_lore(state["user_message"], k=3)
     lore_text = "\n".join(x["text"] for x in lore_hits)
@@ -299,36 +309,42 @@ def reflect(state: GraphState) -> dict:
     逐条 supersede 写库（同 key 旧版自动沉底）+ index_memory 建向量。
     用 supersede 不用 add_memory：玩家改口（换名字）时记忆永远是最新一版。
     """
-    dialogue = "玩家:" + state["user_message"] + "\n老陈:" + state.get("npc_reply", "")
-    # 用 replace 不用 format：REFLECT_PROMPT 里 JSON 示例的花括号会被 format
-    # 当成占位符（KeyError）——字面花括号与 format 天生冲突
-    filled_prompt = REFLECT_PROMPT.replace("{dialogue}", dialogue)
-    messages = [{"role": "system", "content": filled_prompt}]
-    start = time.perf_counter()
-    resp = client.chat.completions.create(model=MODEL_NAME, messages=messages)
-    elapsed_ms = int((time.perf_counter() - start) * 1000)
-    used_tokens = resp.usage.total_tokens if resp.usage else 0
-    # 本轮累计（decide/respond 已经各自加过自己那份，这里续上 reflect 的）
-    acc = {"llm_ms": state.get("llm_ms", 0) + elapsed_ms,
-           "llm_tokens": state.get("llm_tokens", 0) + used_tokens}
-    text = (resp.choices[0].message.content or "").strip()
-    # 模型爱加前言后语（"好的，结果如下："）或代码围栏——只截 JSON 数组本体。
-    # 直接 json.loads 会失败，那整轮记忆就白丢了（9/12 实测出现 2 次）。
-    lo, hi = text.find("["), text.rfind("]")
-    if lo != -1 and hi > lo:
-        text = text[lo:hi + 1]
+    skip_reflect = state.get("ablation", {}).get("reflection") is False
+    facts = []
+    # 本轮 LLM 累计耗时/token：先垫上 decide/respond 那两份，reflect 那份在下面加。
+    # 必须写在 if 外面——关反思时块里那两行不执行，而它末尾要被 log_turn/return 读到。
+    acc = {"llm_ms": state.get("llm_ms", 0), "llm_tokens": state.get("llm_tokens", 0)}
+    if not skip_reflect:
+        dialogue = "玩家:" + state["user_message"] + "\n老陈:" + state.get("npc_reply", "")
+        # 用 replace 不用 format：REFLECT_PROMPT 里 JSON 示例的花括号会被 format
+        # 当成占位符（KeyError）——字面花括号与 format 天生冲突
+        filled_prompt = REFLECT_PROMPT.replace("{dialogue}", dialogue)
+        messages = [{"role": "system", "content": filled_prompt}]
+        start = time.perf_counter()
+        resp = client.chat.completions.create(model=MODEL_NAME, messages=messages)
+        elapsed_ms = int((time.perf_counter() - start) * 1000)
+        used_tokens = resp.usage.total_tokens if resp.usage else 0
+        # 把 reflect 这次调用续进累计（decide/respond 已经各自加过自己那份）
+        acc["llm_ms"] += elapsed_ms
+        acc["llm_tokens"] += used_tokens
+        text = (resp.choices[0].message.content or "").strip()
+        # 模型爱加前言后语（"好的，结果如下："）或代码围栏——只截 JSON 数组本体。
+        # 直接 json.loads 会失败，那整轮记忆就白丢了（9/12 实测出现 2 次）。
+        lo, hi = text.find("["), text.rfind("]")
+        if lo != -1 and hi > lo:
+            text = text[lo:hi + 1]
 
-    try:
-        facts = json.loads(text)
-    except json.JSONDecodeError:
-        print("reflect 抽取解析失败，跳过本轮（LLM 输出非 JSON）")
-        return acc
-    with Session(get_engine()) as session:
-        for f in facts:
-            new_mem = supersede(session, user_id=str(state["player_id"]), key=f["key"],
-                                content_raw=f["content_raw"], kind=f["kind"],
-                                source_turn=state.get("round_no", 0))
-            index_memory(new_mem)
+        try:
+            facts = json.loads(text)
+        except json.JSONDecodeError:
+            print("reflect 抽取解析失败，跳过本轮（LLM 输出非 JSON）")
+            return acc
+        with Session(get_engine()) as session:
+            for f in facts:
+                new_mem = supersede(session, user_id=str(state["player_id"]), key=f["key"],
+                                    content_raw=f["content_raw"], kind=f["kind"],
+                                    source_turn=state.get("round_no", 0))
+                index_memory(new_mem)
 
     # 规则引擎：玩家的行为 → 信任值自动调整（红线 2 闭环）。
     # 写死的规则表保证确定性——评测断言"说线索 trust 必 +2"可精确复现。
