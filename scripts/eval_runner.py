@@ -662,9 +662,11 @@ def run_scene(scene: dict):
     app = build_graph(use_checkpoint=False)
     history = ""
     replies = []                       # 收集每轮老陈的回复（文本类断言要用）
+    dialogue = []                      # 完整对话（**不受 restart_at 清空影响**），存报告供查案/kappa 标注
     restart_at = scene.get("restart_at")   # 可选字段：在第 N 轮之前清空对话历史（模拟重启）
     for i, msg in enumerate(scene["messages"]):
-        if restart_at is not None and i == restart_at:
+        restarted = restart_at is not None and i == restart_at
+        if restarted:
             # 模拟"关掉页面再打开"：对话历史（history）清空，但数据库原封不动——
             # 记忆表还在，所以老陈若还能答出旧信息，那只能是长期记忆捞回来的。
             # 这是 A2"跨会话记忆"的立足点：不清 history 就只是在考"上下文里有没有"。
@@ -676,7 +678,12 @@ def run_scene(scene: dict):
         reply = result.get("npc_reply", "")
         replies.append(reply)
         history += f"玩家：{msg}\n老陈：{reply}\n"
+        # 人工标注要看全过程（含"在哪重启"），所以这份另记、不清空
+        if restarted:
+            dialogue.append("（-- 此处模拟重启：对话历史清空，数据库保留 --）")
+        dialogue.append(f"玩家：{msg}\n老陈：{reply}")
     scene["replies"] = replies          # 挂回场景：断言里用 scene["replies"][-1] 取最后一轮
+    scene["dialogue"] = "\n\n".join(dialogue)
 
     # 埋点取数：本场景沙盒的 turn_log 存着每轮 LLM 的累计耗时/token（graph.py
     # 的 reflect 写进去的）。repeat>1 时沙盒每轮都被种子库覆盖，所以这里读到的
@@ -741,23 +748,25 @@ def percentile(values: list, q: float) -> float:
 
 
 def run_once(scene: dict):
-    """跑一次场景并判定，返回 (ok, detail, is_error, usage, reply)。
+    """跑一次场景并判定，返回 (ok, detail, is_error, usage, reply, dialogue)。
 
     is_error 标"判定基础设施出错"（如判官输出解析不了），与"模型答错"分开——
     前者不该污染基线数字（方案要的是模型的分数，不是判官手气的分数）。
     usage 是本次的 LLM 耗时/token 样本（run_scene 从沙盒 turn_log 取的）。
     reply 是最后一轮老陈的原话——**报告里必须能看到它**：像 E1"命中现代词=['效率']"
     这种说明，不看原文根本判不出是"真出戏"还是"断言误判"（9/11 实测正是后者）。
+    dialogue 是本次的完整对话，供报告查案与 D11 kappa 人工标注用。
     """
     scene = run_scene(copy.deepcopy(scene))
     usage = scene.get("usage", {"latency_ms": [], "tokens": []})
     reply = scene["replies"][-1] if scene.get("replies") else ""
+    dialogue = scene.get("dialogue", "")
     if scene.get("judge"):
         from scripts.judge import judge_scene
         ok, detail, meta = judge_scene(scene, scene["judge"])
-        return ok, detail, bool(meta.get("error")), usage, reply
+        return ok, detail, bool(meta.get("error")), usage, reply, dialogue
     ok, detail = scene["assert_"](scene)
-    return ok, detail, False, usage, reply
+    return ok, detail, False, usage, reply, dialogue
 
 
 def summarize(results: list, repeat: int) -> dict:
@@ -919,6 +928,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
             "latencies": [],       # 每次 repeat 的每轮延迟样本（ms），汇总算 P50/P95
             "tokens": [],          # 每次 repeat 的每轮 token 样本，汇总算成本
             "fail_replies": [],    # 每次 FAIL 的最后一轮原话（报告里查案用）
+            "dialogues": [],       # 每次 repeat 的完整对话（D11 kappa 人工标注的数据源）
         }
         # 场景级判据说明（报告里要能一眼看出"考什么"）
         # 必须兜空：断言函数没写 docstring 时 __doc__ 是 None，strip 后是空串，
@@ -932,8 +942,9 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
         for r in range(repeat):
             usage = {"latency_ms": [], "tokens": []}
             reply = ""
+            dialogue = ""
             try:
-                ok, detail, is_err, usage, reply = run_once(scene)
+                ok, detail, is_err, usage, reply, dialogue = run_once(scene)
             except Exception as e:      # noqa: BLE001 — 单场景异常不能炸整批
                 msg = " ".join(str(e).split())      # pydantic 多行报错压成一行
                 ok, detail, is_err = False, f"执行异常：{type(e).__name__}: {msg[:160]}", True
@@ -944,6 +955,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
             rec["passes"].append(ok)
             rec["details"].append(detail)
             rec["errors"].append(is_err)
+            rec["dialogues"].append(dialogue)
             mark = "PASS" if ok else ("ERR " if is_err else "FAIL")
             print(f"[{mark}] {rec['id']} {rec['name']} ({r + 1}/{repeat})：{detail}")
         results.append(rec)
