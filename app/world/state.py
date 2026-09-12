@@ -117,14 +117,17 @@ def update_quest(clue:str)->dict:
         if quest is None:
             return {"ok": False, "error": "任务不存在"}
         if quest.stage < 2:
-            quest.stage += 1
-            quest.clues = quest.clues + [clue]   # 拼出新列表再赋值——赋值能被追踪
+            if clue not in quest.clues:
+                quest.stage += 1
+                quest.clues = quest.clues + [clue]   # 拼出新列表再赋值——赋值能被追踪
+            else:
+                return {"ok": True,"stage": quest.stage, "title": quest.title,
+                        "clues": quest.clues}
             session.commit()
         return {"ok": True, "stage": quest.stage, "title": quest.title, "clues": quest.clues}
 
 def update_relationship(player_id: int, delta: int, reason: str) -> dict:
     """主动表态，调整信任值（红线 1 写工具之三）。
-
     trust 加 delta 后钳制在 [-10, 10]（D2a 定的区间）。玩家可能没有态度记录
     （None）——懒创建：新建一行 trust=0 再调整（default=0 只兜字段值，兜不了
     "没有行"）。reason 供 D6 可观测使用（记录"为什么信任变了"），暂不落库。
