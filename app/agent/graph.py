@@ -15,6 +15,7 @@
 import sqlite3
 import json
 import os
+import re
 import time
 from typing import TypedDict
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -25,7 +26,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from langgraph.config import get_stream_writer
 from langchain_openai import ChatOpenAI
-from app.agent.prompts import GOAL_PROMPT, REFLECT_PROMPT, SYSTEM_PROMPT, TOOL_RULES
+from app.agent.prompts import (GOAL_PROMPT, NO_TOOL_RULE, REFLECT_PROMPT,
+                               SYSTEM_PROMPT, TOOL_RULES)
 from app.agent.rules import judge_relationship_change
 from app.agent.tools import make_tools
 from app.agent.trace import log_turn
@@ -221,6 +223,36 @@ def act(state: GraphState) -> dict:
             "used_tools": state.get("used_tools", []) + [tool_call["name"]]}
 
 
+# 工具调用文本的固定形态（清洗用）。只匹配这些形状，避免误伤正常台词。
+_TOOL_TAG = (r"(?:tool_call|invoke|parameter|tool_\w+|update_quest|update_relationship"
+             r"|transfer_item|get_world_state|search_lore|recall_memory)")
+_TOOL_TEXT_PATTERNS = [
+    # 成对标签块：<tool_call>…</tool_call>、<invoke>…</invoke>、
+    # 以及模型直接拿工具名当标签的 <update_quest>…</update_quest>（9/12 探针实测）
+    re.compile(rf"<({_TOOL_TAG})[\s\S]*?</\1>", re.I),
+    # 配对缺失时的孤立标签
+    re.compile(rf"</?{_TOOL_TAG}[^>]*>", re.I),
+    # 裸 JSON：{"name": "...", "arguments": {...}}
+    re.compile(r'\{\s*"name"\s*:\s*"[^"]*"\s*,\s*"arguments"\s*:[\s\S]*?\}\s*\}?', re.I),
+]
+
+
+def _strip_tool_text(text: str) -> str:
+    """删掉混进台词的工具调用文本（respond 手里没工具时的跑偏产物）。
+
+    respond 不传 tools，模型"还想调工具"就只剩打字一条路，于是台词里混进
+    <tool_call>update_quest{...}</tool_call>（9/12 D3 实测，玩家能直接看到）。
+    NO_TOOL_RULE 是主防线，这里是兜底——模型偶尔不听。
+    只认工具调用的固定形态，不碰正常台词。
+    """
+    for p in _TOOL_TEXT_PATTERNS:
+        text = p.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if not text:
+        print("respond 输出全是工具文本，清洗后为空")
+    return text
+
+
 def respond(state: GraphState) -> dict:
     """按人设生成老陈的最终回复（不带工具）。
 
@@ -230,7 +262,7 @@ def respond(state: GraphState) -> dict:
     context = build_context(state)
     user_content = context + "\n\n【玩家本轮的话】\n" + state["user_message"]
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT},
+        {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT + "\n\n" + NO_TOOL_RULE},
         {"role": "user", "content": user_content}
     ]
 
@@ -255,7 +287,7 @@ def respond(state: GraphState) -> dict:
         if getattr(chunk, "usage_metadata", None):
             used_tokens = chunk.usage_metadata.get("total_tokens", 0)
     elapsed_ms = int((time.perf_counter() - start) * 1000)
-    return {"npc_reply": "".join(parts),
+    return {"npc_reply": _strip_tool_text("".join(parts)),
             "llm_ms": state.get("llm_ms", 0) + elapsed_ms,
             "llm_tokens": state.get("llm_tokens", 0) + used_tokens}
 
