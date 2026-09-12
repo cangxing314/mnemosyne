@@ -35,6 +35,7 @@ def chat(req: ChatRequest):
         "player_id": s["player_id"],
         "user_message": req.message,
         "turn": 0,
+        "used_tools": [],                                     # 同 turn：checkpoint 会存着上轮的，每轮开工清空
         "history": "\n".join(s["history"][-8:]),               # 和 CLI 同款：最近 8 条
     }, config={"configurable": {"thread_id": req.session_id}})
     reply = result.get("npc_reply", "")
@@ -102,7 +103,7 @@ async def chat_stream(req: ChatRequest):
         parts = []
         async for event in graph_stream.astream(
             {"player_id": s["player_id"], "user_message": req.message,
-             "turn": 0, "history": "\n".join(s["history"][-8:])},
+             "turn": 0, "used_tools": [], "history": "\n".join(s["history"][-8:])},
             stream_mode="custom",
         ):
             t = event.get("token", "") if isinstance(event, dict) else ""

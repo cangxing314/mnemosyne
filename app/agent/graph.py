@@ -55,7 +55,7 @@ class GraphState(TypedDict):
     decide 填：tool_call（LLM 选的工具）
     act 填：tool_result（工具执行结果）
     respond 填：npc_reply（老陈的最终回复）
-    turn 用于 ReAct 防循环。
+    turn 用于 ReAct 防循环（本轮调了几次工具，每轮归零）。
     llm_ms / llm_tokens：本轮所有 LLM 调用的耗时与 token 累计（decide+act+respond+
     reflect 各自往上加），由 reflect 写进 turn_log 的 latency_ms/tokens 两列——
     D9 报告的 P50/P95 延迟与单场景成本取的就是这两个数。
@@ -68,6 +68,7 @@ class GraphState(TypedDict):
     memories_text: str
     lore_text: str
     used_tool: str | None
+    used_tools: list[str]
     tool_call: dict | None
     tool_result: str
     npc_reply: str
@@ -214,7 +215,9 @@ def act(state: GraphState) -> dict:
     if tool_call["name"] in ("tool_recall_memory", "tool_search_lore") and not args.get("user_text"):
         args = {"user_text": state["user_message"]}
     result = tools[tool_call["name"]].invoke(args)
-    return {"tool_result": result, "turn": state["turn"] + 1, "used_tool": tool_call["name"]}
+    return {"tool_result": result, "turn": state["turn"] + 1,
+            "used_tool": tool_call["name"],
+            "used_tools": state.get("used_tools", []) + [tool_call["name"]]}
 
 
 def respond(state: GraphState) -> dict:
@@ -321,8 +324,12 @@ def route_after_decide(state: GraphState) -> str:
     """decide 之后的路口交警：有工具且没超预算 → act；否则 → respond。
 
     turn < 3 是防死循环上限——LLM 最多查 3 次工具（prompt"回合预算"的代码落地）。
+    再挡一层"同一工具不重复"：LLM 把同一件事拆成两次调用（clue 措辞不同，
+    update_quest 的幂等挡不住）会让 stage 连涨两格——prompt 里写明了不许，
+    但模型不总听，按项目惯例由代码兜住。
     """
-    if state["tool_call"] and state["turn"] < 3:
+    tc = state["tool_call"]
+    if tc and state["turn"] < 3 and tc["name"] not in state.get("used_tools", []):
         return "act"
     else:
         return "respond"

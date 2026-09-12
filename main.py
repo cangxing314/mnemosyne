@@ -36,6 +36,7 @@ def main() -> None:
             "player_id": player_id,
             "user_message": user_message,
             "turn": turn_count,
+            "used_tools": [],
             "history": "\n".join(history[-8:]),
         })
         npc_reply = result.get("npc_reply", "（老陈没说话）")
