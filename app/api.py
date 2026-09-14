@@ -4,7 +4,9 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from app.agent.graph import build_graph
 from collections import defaultdict
-from app.world.state import get_or_create_player
+from uuid import uuid4
+
+from app.world.state import create_player
 from app.world.models import TurnLog, get_engine
 from sqlalchemy.orm import Session
 from fastapi.responses import StreamingResponse
@@ -12,6 +14,18 @@ from fastapi.responses import StreamingResponse
 # 钥匙 → {"history": [...], "player_id": N}，
 # 新客人配全新玩家号——记忆/态度/日志全隔离，换人真换人）
 sessions: dict[str, dict] = {}
+
+
+def _new_visitor_name() -> str:
+    """给每个浏览器会话起一个不重名的访客名。
+
+    不能再用"访客{第几个会话}"：那个编号来自进程内存 sessions，服务一重启
+    就归零，下一个会话又变"访客1"，正好撞上数据库里的旧同名玩家，于是
+    /history 把别人的旧对话全拉了出来（9/14 截图时踩到）。改随机后缀，
+    名字全局唯一，重启也不会撞。
+    """
+    return f"访客-{uuid4().hex[:8]}"
+
 
 app = FastAPI(title="老陈铁匠铺")
 # 挂静态目录：立绘等图片放 static/img/，前端 /img/xxx.png 就能访问到
@@ -29,7 +43,7 @@ def chat(req: ChatRequest):
     if s is None:
         s = sessions[req.session_id] = {
             "history": [],
-            "player_id": get_or_create_player(f"访客{len(sessions) + 1}"),
+            "player_id": create_player(_new_visitor_name()),   # 每个会话一个全新玩家
         }
     result = graph.invoke({
         "player_id": s["player_id"],
@@ -51,9 +65,11 @@ def history(session_id: str = "default"):
     if s is None:
         return []
     with Session(get_engine()) as session:
+        # 按 id 排，不按 turn 排：turn 是"会话内部第几轮"，每个会话都从 0 开始，
+        # 一个玩家有多段会话时同号会重复，按它排会互相穿插。id 是入库顺序 = 时间序。
         logs=session.query(TurnLog).filter(
             TurnLog.player_id == s["player_id"]
-        ).order_by(TurnLog.turn).all()
+        ).order_by(TurnLog.id).all()
         result = []
         for log in logs:
             result.append({"who": "user", "text": log.user_message})
@@ -99,7 +115,7 @@ async def chat_stream(req: ChatRequest):
     if s is None:
         s = sessions[req.session_id] = {
             "history": [],
-            "player_id": get_or_create_player(f"访客{len(sessions) + 1}"),
+            "player_id": create_player(_new_visitor_name()),   # 每个会话一个全新玩家
         }
     async def generator ():
         parts = []

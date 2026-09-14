@@ -5,7 +5,9 @@ get_world_state()      —— 只读：把四张表组装成一个快照 dict。
                          ORM 对象挂着数据库连接（Session 关了会 DetachedInstanceError），
                          也无法直接 JSON 序列化；dict 是纯数据，跨层传递安全。
 get_or_create_player() —— 写：按名字找玩家，找不到就新建，返回玩家 id。
-                         会话第一次进来时玩家还不存在，需要"找或建"。
+                         给"要反复复用同一个玩家"的场景用（CLI 的"旅行者"）。
+create_player()        —— 写：无条件新建玩家，返回 id。
+                         给"每次都要一个全新玩家"的场景用（Web 层每个浏览器会话）。
 """
 
 from sqlalchemy import select
@@ -72,6 +74,24 @@ def get_or_create_player(name: str) -> int:
         if player is not None:
             return player.id
 
+        player = Player(name=name)
+        session.add(player)
+        session.commit()
+        session.refresh(player)
+        return player.id
+
+
+def create_player(name: str) -> int:
+    """无条件新建一个玩家，返回 id。
+
+    和 get_or_create_player 的区别：那个是"按名字找，找不到才建"（CLI 的
+    "旅行者"要反复复用同一个玩家）；这个是"每次都要新的"——Web 层每个浏览器
+    会话都该拿到干净的记忆/态度/日志，所以不查重，直接建。
+
+    名字由调用方保证不重（见 api.py 的 _new_visitor_name）。name 列没有唯一
+    约束，重名不会报错，但两个会话会读到彼此的历史。
+    """
+    with Session(get_engine()) as session:
         player = Player(name=name)
         session.add(player)
         session.commit()

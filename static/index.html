@@ -161,7 +161,8 @@ box.addEventListener("keydown", e => {
 });
 
 /* 页面一打开就执行：把这个会话的旧对话拉回来画成气泡
-   （历史存在后端 turn_log 表里——刷新/重启后界面不丢对话） */
+   （历史存在后端 turn_log 表里。会话钥匙→玩家的对应关系在后端进程内存里，
+     所以刷新页面不丢对话；但服务重启后旧对话不再显示——那时会当新客人接待） */
 async function loadHistory() {
     const resp = await fetch("/history?session_id=" + sessionId);  // 问后端要旧对话
     const data = await resp.json();                                // 转成 [{who, text}, ...]
