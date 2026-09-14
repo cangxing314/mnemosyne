@@ -12,8 +12,8 @@
      机制；默认的"面查"是绕开架构的旧口径（自省坑 61）。全模型同口径。
 
 用法：
-  .venv\\Scripts\\python.exe scripts/sweep.py                # 跑全部 6 个
-  .venv\\Scripts\\python.exe scripts/sweep.py --only kimi-k2.5  # 只跑指定的
+  .venv\\Scripts\\python.exe scripts/sweep.py                # 跑 MODELS 里全部（当前 3 家）
+  .venv\\Scripts\\python.exe scripts/sweep.py --only glm-5.2  # 只跑指定的
   .venv\\Scripts\\python.exe scripts/sweep.py --force          # 已跑过的也重跑
   .venv\\Scripts\\python.exe scripts/sweep.py --ping-only      # 只验连通性，不跑评测
   .venv\\Scripts\\python.exe scripts/sweep.py --summary-only   # 只按已有报告重写汇总表
@@ -43,42 +43,39 @@ DS_BASE = "https://api.deepseek.com"
 DASHSCOPE_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 # (标签, 模型 id, 接口地址, 取哪个环境变量当 key)
-# 顺序 = 跑的顺序：便宜的在前（早失败早止损），最贵的 kimi-k3 压最后（随时可掐）。
+# 顺序 = 跑的顺序：便宜的在前（早失败早止损），最贵的压最后（随时可掐）。
 #
-# ⚠️ 2026-09-14 更新为**各厂商当前能链接到的最新型号**。当天实测：
-#    · DeepSeek  官方 /models 只有 deepseek-flash / deepseek-v4-pro；
-#                百炼另托管 deepseek-v4.1-flash（比 v4-flash 新的 flash 线）→ 取之。
-#    · 智谱      GLM-5.3 / GLM-5.3-Flash 在百炼上返回「product is not activated」
-#                → 账号未开通，只能用 glm-5.2（当前可用的最新）。
-#    · 月之暗面   kimi-k3（旗舰最新）+ kimi-k2.7-code（次新）。
-#    · MiniMax   MiniMax-M3 同样未开通。
-#    所以"最新可用"= 3 家厂商、5 个型号。
+# ★ 这份清单 = **报告里实际跑过的那三家**（`docs/D11-跨模型sweep报告.md`）。
+#   2026-09-14 晚定：清单必须与报告一致，否则别人 clone 下来复现不出报告里的数字。
+#   历史教训：当天下午曾把清单换成"各厂商最新型号"（v4.1-flash / v4-pro / kimi-k3），
+#   结果报告里那三家跑不出来了（`--only deepseek-flash` 直接报"没匹配到任何模型"），
+#   而且默认跑全套会带上 ¥30/M 的 kimi-k3——清单漂移既毁可复现性又烧钱。
+#   **要改清单，先改报告，两件事必须同一轮做。**
+#
+# 三家为什么这么选（9/13–9/14 实测时的可用情况）：
+#    · DeepSeek   官方 /models 的 flash 线，默认大脑模型，也是评测的基准档
+#    · 智谱       GLM-5.3 在百炼上返回「product is not activated」（账号未开通）
+#                 → 取当时可用的最新 glm-5.2
+#    · 月之暗面   kimi-k2.7-code（代码向模型，当第三方对照）
 MODELS = [
-    ("deepseek-v4.1-flash", "deepseek-v4.1-flash", DASHSCOPE_BASE, "DASHSCOPE_API_KEY"),
+    ("deepseek-flash",      "deepseek-flash",      DS_BASE,        "DEEPSEEK_API_KEY"),
     ("glm-5.2",             "glm-5.2",             DASHSCOPE_BASE, "DASHSCOPE_API_KEY"),
-    ("deepseek-v4-pro",     "deepseek-v4-pro",     DS_BASE,        "DEEPSEEK_API_KEY"),
     ("kimi-k2.7-code",      "kimi-k2.7-code",      DASHSCOPE_BASE, "DASHSCOPE_API_KEY"),
-    ("kimi-k3",             "kimi-k3",             DASHSCOPE_BASE, "DASHSCOPE_API_KEY"),
 ]
 
 # 成本估算用的**量级**单价（元 / 百万 token，输入输出混在一起的粗估）。
 # ⚠️ 没逐家核实实时价目，只用来给个数量级；精确金额以各家账单为准。
 PRICE_EST = {
-    "deepseek-v4.1-flash": 3.0,
+    "deepseek-flash": 3.0,
     "glm-5.2": 10.0,
-    "deepseek-v4-pro": 8.0,
     "kimi-k2.7-code": 12.0,
-    "kimi-k3": 30.0,
 }
 
 # 汇总表里显示用的厂商名（跟 MODELS 的标签对应，纯展示）
 VENDOR = {
-    "deepseek-flash": "DeepSeek",        # 9/13 跑完的旧档，留在表里作对照
-    "deepseek-v4.1-flash": "DeepSeek",
-    "deepseek-v4-pro": "DeepSeek",
+    "deepseek-flash": "DeepSeek",
     "glm-5.2": "智谱",
     "kimi-k2.7-code": "月之暗面",
-    "kimi-k3": "月之暗面",
 }
 
 OUT_DIR = PROJECT_ROOT / "data" / "reports" / "sweep"
