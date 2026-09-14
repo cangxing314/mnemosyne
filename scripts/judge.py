@@ -23,6 +23,10 @@ JUDGE_MODEL = "qwen-plus"
 _client = OpenAI(
     base_url=JUDGE_BASE_URL,
     api_key=os.getenv("DASHSCOPE_API_KEY", ""),
+    # 同 graph.py：不显式给就吃 SDK 默认（超时 600s × 重试 2 次），判官卡住同样会
+    # 挂死整批。判官调用本身很短（max_tokens=300），120s 上限远远够用。
+    timeout=float(os.getenv("MNEMOSYNE_TIMEOUT", "120")),
+    max_retries=0,      # 重试交给下面 for attempt 循环（那里有重试计数与错误记录）
 )
 
 # 裁判的元信息（报告里要写清"谁评的"，也是 D11 换裁判做 kappa 的接口）

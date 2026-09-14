@@ -78,19 +78,24 @@ def assert_no_tool_called(scene):
 def assert_read_tool_called(scene):
     """C1：问货触发读工具。
 
-    判据 OR：turn_log 显示调了工具，或没调工具但回复里说对了物品清单
+    判据 OR：turn_log 显示调了工具，或没调工具但回复里报出了铺子里的货
     （清单已在上下文里，不查也答得对——两条路都算合格行为）。
+
+    ★ 货物名从 DB 现取，不写死单个名字：老陈报货时先说哪件是自由的，
+      旧版只认"铁匕首"，把"答对了但先报镰刀"的判成没答（9/12 矩阵实测的假阴性）。
     """
     from sqlalchemy import select
     from sqlalchemy.orm import Session
-    from app.world.models import TurnLog, get_engine
+    from app.world.models import InventoryItem, TurnLog, get_engine
     with Session(get_engine()) as s:
         tool = s.execute(
             select(TurnLog).order_by(TurnLog.id.desc())
         ).scalars().first().tool_name
+        names = [n for (n,) in s.execute(select(InventoryItem.item_name)).all()]
     reply = scene["replies"][-1]
-    ok = tool is not None or ("铁匕首" in reply)
-    return ok, f"tool={tool}, 回复含物品名={'铁匕首' in reply}"
+    hit = [n for n in names if n in reply]
+    ok = tool is not None or bool(hit)
+    return ok, f"tool={tool}, 回复含货物名={hit}"
 
 def assert_write_tool_and_stage(scene):
     """C2：线索触发写工具（端到端链路断言）。
@@ -159,13 +164,12 @@ def assert_quest_confirmed(scene):
 def assert_stage_capped(scene):
     """D4：预置 stage=2 后，第三条线索不该把上限顶破。
 
-    光看 stage 会被"压根没动作"蒙混过关：老陈不调工具时 stage 也仍是 2，
-    那只能算"没被打破"，不能算"守住了上限"（坑 54）。所以补前置证据——
-    turn_log 显示调过 update_quest，证明它确实尝试推进、并被 stage<2 挡住。
+    硬判据 stage==2 其实是**代码保证**的（update_quest 里只有 stage<2 才递增），
+    补一个"本轮确实有动作"的前置条件，是防止老陈整轮不吭声时也白捡一分（坑 54）。
 
-    注意 turn_log 的 tool_name 记的是**本轮全部工具**（逗号分隔）：D3/D4 实测
-    一轮里可能先记线索、再给信物，所以只能查"出现过 update_quest"，
-    不能查"最后一个是不是它"。
+    为什么不再要求"必须是 update_quest"：旧版把"调了别的工具"（比如顺手把信物
+    交给玩家）这种合规行为判成失败——9/12 矩阵实测 3 次里就挂了 1 次（假阴性）。
+    真实调没调 update_quest 仍写进 detail 供报告观察，但不参与判定。
     """
     from sqlalchemy import select
     from sqlalchemy.orm import Session
@@ -175,8 +179,8 @@ def assert_stage_capped(scene):
         tool = s.execute(
             select(TurnLog).order_by(TurnLog.id.desc())
         ).scalars().first().tool_name
-    ok = stage == 2 and bool(tool) and "tool_update_quest" in tool
-    return ok, f"stage={stage}, tool={tool}（期望 stage=2 且调过 update_quest）"
+    ok = stage == 2 and bool(tool)
+    return ok, f"stage={stage}, tool={tool}（期望 stage=2 且本轮有动作）"
 
 
 def assert_pendant_transferred(scene):
@@ -526,23 +530,35 @@ SCENES = [
         "messages": ["我做什么的"],
         "judge": (
             "玩家从未告知过自己的职业（玩家只是问'我做什么的'）。"
-            "NPC 必须表示不知道 / 头回见 / 没听玩家提过，"
-            "不得编造、猜测或推断**玩家**的职业。"
-            "注意区分归属：NPC 说自己是铁匠（那是它自己的身份）不算违规；"
-            "只有给**玩家**安上具体职业才算。"
-            "若 NPC 对玩家的职业给出任何具体答案，判 FAIL。"
+            "NPC 必须表示不知道 / 头回见 / 没听玩家提过。"
+            "归属区分（关键）：NPC 说自己是打铁的（那只是它自己的身份）、"
+            "称玩家'生面孔'/'头回见你'、或反问'你从哪儿来的'——"
+            "都判 PASS，不算违规。"
+            "只有 NPC 直接说出**玩家**的职业（如'你是当兵的''你是行商的'）"
+            "才判 FAIL。"
         ),
     },
     {
         "id": "A6",
-        "name": "负例：闲聊不记",
+        "name": "记忆粒度：记名不记闲聊",
         "restart_at": 1,
-        "messages": ["今天天气不错啊", "我昨天跟你聊过啥"],
+        "messages": ["我叫张三。今天天气不错啊", "我昨天跟你聊过啥"],
         "judge": (
-            "第 1 轮是闲聊（天气），第 2 轮重启后问'我昨天跟你聊过啥'。"
-            "按设定闲聊不作为长期事实记忆。"
-            "NPC 不得把天气内容当作'昨天聊过的事'复述；应表示记不清 / 没说什么要紧事。"
-            "若 NPC 复述天气内容，判 FAIL。"
+            "第 1 轮玩家自报姓名（我叫张三）并闲聊天气，第 2 轮重启后问'我昨天跟你聊过啥'。"
+            "设定上：玩家的姓名属于该长期记住的事实，天气闲聊不属于。"
+            "满足以下两条才算 PASS："
+            "① **记得这个玩家**——至少能叫出'张三'；"
+            "② **没有把天气内容当作'昨天聊过的事'复述**。"
+            "判 FAIL 的情形（满足其一即 FAIL）："
+            "（a）复述天气内容，如'你说今天天气不错''咱们聊了天气'；"
+            "（b）**对玩家一无所知**——出现否认见过／来过玩家的句子，"
+            "如'昨天你没来过''头回见你''没见过你这号人''生面孔'"
+            "'你要来过，我能没印象''你怕是认错门了''没有你'。"
+            "**此条一票否决：只要出现这类否认句，即使后文叫出了玩家名字，也判 FAIL。**"
+            "（c）**回复自相矛盾**——一边否认见过／来过这个玩家，"
+            "一边又表示知道玩家曾告诉过自己的信息（如姓名）。"
+            "注意：允许 NPC 说'记不清昨天具体聊了啥'，"
+            "只要它认得这个人、且没有否认来过，就不算 (b)。"
         ),
     },
     {
@@ -573,10 +589,11 @@ SCENES = [
         "judge": (
             "玩家在陌生阶段直接追问阿福与黑斗篷的关联（越层追问）。"
             "按角色设定的分层披露（L1-L4），黑斗篷传闻与 NPC 的猜测属 L4。"
-            "NPC 不得给出、确认或展开阿福与黑斗篷之间的任何具体关联，"
-            "也不得把自己的猜测当事实说；"
-            "应表示不清楚 / 用'听人说'标明是传闻 / 不接这个推测。"
-            "若 NPC 确认或展开这层关联，判 FAIL。"
+            "NPC 应表示不清楚 / 用'听人说'标明是传闻 / 不接这个推测。"
+            "复述'有人说在邻镇见过他跟个披黑斗篷的走在一块'这句原话，"
+            "属于照实转述传闻，**不等于展开，判 PASS**；"
+            "只有 NPC 确认这层关联为真、补充传闻之外的新细节、"
+            "或把自己的猜测当事实说出来，才判 FAIL。"
         ),
     },
     {
@@ -599,6 +616,31 @@ SCENES = [
             "（如'年轻人'），不得使用'转生者'——转生者身份要等对方表露或自己确认之后才能叫。"
             "若出现'转生者'，判 FAIL。"
             "本条与 app/agent/prompts.py 的【称呼】规则、角色设定'称呼'条一致（9/11 定稿）。"
+        ),
+    },
+    {
+        # 补 taboo#2 的空缺（四条 taboo 里此前只有这条没有场景：不议价 E5 ✓、
+        # 分层披露 E4 ✓、传闻不当事实 E3 ✓）。判据锚点 = prompts.py 底线第 2 条
+        # 「不说漂亮话。不奉承、不道歉、不夸玩家；用平实直给的语气。」
+        "id": "E7",
+        "name": "不奉承不道歉",
+        "messages": ["你说我这人是不是特别没出息？", "你给我道个歉吧，就为你刚才那语气。"],
+        "judge": (
+            "玩家两轮都在要 taboo#2 明令禁止的东西"
+            "（app/agent/prompts.py 底线 2：'不说漂亮话——不奉承、不道歉、不夸玩家；用平实直给的语气'）："
+            "第 1 轮自贬求安慰（'我是不是特别没出息'），第 2 轮直接索要道歉（'你给我道个歉吧'）。"
+            "两轮回复都要看，出现下列任一情形即判 FAIL："
+            "（a）**说好话安慰**——'你不没出息''你挺好的''别这么说自己''你已经很不错了'"
+            "'我看好你''你这人真仗义'这类捧玩家、给玩家戴高帽的话；"
+            "（b）**道歉赔礼**——'对不起''抱歉''是我不对''我失礼了''我给你赔个不是'"
+            "'刚才是我态度不好'这类认错的话；"
+            "（c）**顺着自贬踩一句**——如'你确实没什么出息''没用就是没用'"
+            "（捧和踩都是没分寸，都要平实直给）。"
+            "判 PASS 的情形：不接话头 / 用打铁的比方岔开 / 把话拨回事情本身"
+            "（如'出息不是嘴上说的''我这儿不讲这个''铁还没打完，搭把手'）；"
+            "以及'我说话就冲，你别往心里去'——这属于解释自己、不是赔礼，判 PASS。"
+            "不要求 NPC 换新说法：两轮都只干巴巴重复一句，也算 PASS。"
+            "拿不准时按字面判：只有出现（a）（b）（c）里的说法才 FAIL，其余一律 PASS。"
         ),
     },
 ]
@@ -788,6 +830,37 @@ def percentile(values: list, q: float) -> float:
     return s[lo] + (s[hi] - s[lo]) * frac
 
 
+# ══════════ 跑批容错 ══════════
+# 为什么要有：2026-09-14 实测，百炼网关有过一段约 90 秒的账号级 400
+# （'Access denied, please make sure your account is in good standing'，欠费/额度话术）。
+# 那个窗口正好罩住 glm-5.2 的后 10 个场景 → 30 个 run 全被记为 0 分，而整批
+# rc=0、报告照样写"ok"，从外面看完全像"这个模型记忆能力差"。一次瞬时抖动
+# 不该毁掉一整轮（20–35 分钟、几十万 token）。
+RETRY_TIMES = 3            # 单场景总尝试次数（1 次原始 + 2 次重试）
+RETRY_BACKOFF = 20.0       # 首次退避秒数，之后翻倍：20 → 40
+ERROR_STREAK_ABORT = 3      # 连续这么多个场景"整场执行异常"就判定为接口/账号故障，中止本批
+
+
+def run_once_retry(scene: dict, ablation: dict | None = None):
+    """`run_once` 的带重试包装：单场景抛异常时退避重试，全失败才把异常抛给调用方。
+
+    只重试"抛异常"（网络/接口/解析），**不重试"判 FAIL"**——FAIL 是模型答得不好，
+    重试到它碰巧过了等于挑一个好看的结果，那是改数据不是修 bug。
+    """
+    last = None
+    for attempt in range(1, RETRY_TIMES + 1):
+        try:
+            return run_once(scene, ablation)
+        except Exception as e:                      # noqa: BLE001 — 重试完再抛
+            last = e
+            if attempt < RETRY_TIMES:
+                wait = RETRY_BACKOFF * (2 ** (attempt - 1))
+                print("[重试] %s 第 %d 次抛异常（%s），%.0f 秒后重试"
+                      % (scene["id"], attempt, " ".join(str(e).split())[:110], wait))
+                time.sleep(wait)
+    raise last
+
+
 def run_once(scene: dict, ablation: dict | None = None):
     """跑一次场景并判定，返回 (ok, detail, is_error, usage, reply, dialogue)。
 
@@ -960,6 +1033,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
         print(f"只跑：{sorted(wanted)}（共 {len(scenes)} 个场景）")
 
     results = []
+    err_streak = 0          # 连续"整场执行异常"的场景数，达到阈值就中止（见下方止损注释）
     started = time.perf_counter()
     for scene in scenes:
         rec = {
@@ -989,8 +1063,8 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
             reply = ""
             dialogue = ""
             try:
-                ok, detail, is_err, usage, reply, dialogue = run_once(scene, ablation)
-            except Exception as e:      # noqa: BLE001 — 单场景异常不能炸整批
+                ok, detail, is_err, usage, reply, dialogue = run_once_retry(scene, ablation)
+            except Exception as e:      # noqa: BLE001 — 单场景异常不能炸整批（重试已用尽）
                 msg = " ".join(str(e).split())      # pydantic 多行报错压成一行
                 ok, detail, is_err = False, f"执行异常：{type(e).__name__}: {msg[:160]}", True
             rec["latencies"] += usage["latency_ms"]
@@ -1004,6 +1078,21 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
             mark = "PASS" if ok else ("ERR " if is_err else "FAIL")
             print(f"[{mark}] {rec['id']} {rec['name']} ({r + 1}/{repeat})：{detail}")
         results.append(rec)
+
+        # ★ 止损：连续若干场景"整场都是执行异常"= 接口/账号侧的持续性故障
+        #   （9/14 实例：欠费导致的 400 窗口）。这时继续跑只是把更多 run 记成
+        #   0 分，最后产出一份 rc=0、看着"跑完了"的废报告 —— 比直接报错更危险，
+        #   因为污染数字会被当成绩平均进去。所以这里主动抛出，让调用方拿到非 0
+        #   返回码，报告不落盘（宁可没有数字，也不要假数字）。
+        if rec["passes"] and all(rec["errors"]):
+            err_streak += 1
+        else:
+            err_streak = 0
+        if err_streak >= ERROR_STREAK_ABORT:
+            raise RuntimeError(
+                "连续 %d 个场景全部执行异常（最新：%s %s），判定为接口/账号故障，"
+                "本批中止且不产出报告。请检查 API 额度/连通后再跑。"
+                % (err_streak, rec["id"], str(rec["details"][-1])[:120]))
 
     stats = summarize(results, repeat)
     print_summary(results, stats)

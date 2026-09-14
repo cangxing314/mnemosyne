@@ -12,6 +12,14 @@ dependencies = [
     "sqlalchemy>=2.0.52",
     "langgraph>=0.4.0",
     "langgraph-checkpoint-sqlite>=2.0.0",
+    # ↓ D7 做 Web 版（api.py / SSE 流式）时装的，当时漏写进这里：
+    #   结果 pyproject 与实际依赖脱节——别人克隆下来按它装包会缺一半、跑不起来。
+    #   D11 做 Docker 时暴露出来，一并补齐（版本对齐 .venv 实测）。
+    "fastapi>=0.141.1",
+    "uvicorn>=0.52.4",
+    "chromadb>=1.5.9",
+    "langchain-core>=1.6.2",
+    "langchain-openai>=1.6.1",
 ]
 
 [[tool.uv.index]]

@@ -27,6 +27,7 @@ class Memory(Base):
       id            主键（数据库自增编号，永不改的锚）
       user_id       记忆属于哪个玩家（检索时按它隔离，防止记忆串号）
       kind          记忆类别：episodic 事件 / semantic 语义 / preference 偏好 / relationship 关系
+                    / summary 摘要（有损压缩的背景，key 固定 "summary"，永远只有一条生效）
       key           归一化主题键（如 residence 住处）：同 key 新记忆触发旧记忆沉底
       content_raw   记忆原文（不存摘要——论文实证原文版全指标胜出）
       entities      关联实体列表（如 ["陈默", "铁匕首"]）
@@ -42,11 +43,12 @@ class Memory(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    # 记忆四分类：episodic 事件 / semantic 语义 / preference 偏好 / relationship 关系
+    # 记忆五分类：episodic 事件 / semantic 语义 / preference 偏好 / relationship 关系 / summary 摘要
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     # 归一化键：同 key 的新记忆会触发旧记忆沉底
     key: Mapped[str] = mapped_column(String(128), nullable=False)
-    # 保原文不存摘要（论文实证：原文版全指标胜出）
+    # 事实层保原文不压缩（论文实证：原文版全指标胜出）；
+    # 摘要层（kind="summary"）存压缩后的背景，这里放摘要正文。
     content_raw: Mapped[str] = mapped_column(Text, nullable=False)
     entities: Mapped[list[str]] = mapped_column(JSON, default=list)
     importance: Mapped[int] = mapped_column(Integer, default=5)

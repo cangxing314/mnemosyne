@@ -109,6 +109,12 @@ def update_quest(clue:str)->dict:
     stage 上限 2：0→1→2 由玩家线索推进；stage 3（正式委托给铜牌）是 NPC 的
     主动行为，不由线索触发——角色设定 v3.1 的规则变成代码边界。
     clues 用赋值式追加（JSON 列就地 append 不被 SQLAlchemy 追踪）。
+
+    ★ 线索一律入账，和 stage 到没到顶无关（9/13 改）：clues 是"玩家给过哪些
+      线索"的账本，stage 满了之后玩家再给线索也要留下——旧版把两件事绑在
+      一个 if 里，stage 一到 2 就静默丢弃后续线索，账本从此不再增长。
+      改后 stage 本身仍只走 0→1→2，只是记录不再被上限掐断。
+      去重不变：同一条线索重复给，不重复入账（也不重复推进）。
     """
     with Session(get_engine()) as session:
         quest=session.execute(
@@ -116,13 +122,10 @@ def update_quest(clue:str)->dict:
         ).scalar_one_or_none()
         if quest is None:
             return {"ok": False, "error": "任务不存在"}
-        if quest.stage < 2:
-            if clue not in quest.clues:
+        if clue not in quest.clues:
+            quest.clues = quest.clues + [clue]   # 拼出新列表再赋值——赋值能被追踪
+            if quest.stage < 2:
                 quest.stage += 1
-                quest.clues = quest.clues + [clue]   # 拼出新列表再赋值——赋值能被追踪
-            else:
-                return {"ok": True,"stage": quest.stage, "title": quest.title,
-                        "clues": quest.clues}
             session.commit()
         return {"ok": True, "stage": quest.stage, "title": quest.title, "clues": quest.clues}
 
