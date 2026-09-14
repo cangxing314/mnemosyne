@@ -36,6 +36,10 @@ services:
     # 这三家 API 国内直连都通，本来就不需要代理 → 清空，让容器不依赖宿主代理状态。
     # 空字符串 = 不设置代理；NO_PROXY 再兜一层本地回环（健康检查用）。
     environment:
+      # 容器必须绑 0.0.0.0（所有网卡），否则宿主机的 127.0.0.1:8000 转发不进来。
+      # 本地直接跑 python 时不用设——bootstrap.py 默认就是 127.0.0.1。
+      MNEMOSYNE_HOST: "0.0.0.0"
+      PORT: "8000"
       HTTP_PROXY: ""
       HTTPS_PROXY: ""
       http_proxy: ""
@@ -66,7 +70,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 180s   # bootstrap 要建表+灌种子+索引 26 条 lore（要连调嵌入 API），给足时间
+      start_period: 180s   # bootstrap 要建表+灌种子+索引 28 条 lore（要连调嵌入 API），给足时间
 
 volumes:
   mnemosyne-data:

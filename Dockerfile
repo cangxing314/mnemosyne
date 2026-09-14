@@ -49,6 +49,10 @@ COPY scripts/bootstrap.py ./scripts/bootstrap.py
 
 EXPOSE 8000
 
+# 容器里必须绑 0.0.0.0（所有网卡），否则宿主机转发不进来。
+# 本地直接 python 跑时不需要这个——bootstrap.py 的默认值是 127.0.0.1。
+ENV MNEMOSYNE_HOST=0.0.0.0 PORT=8000
+
 # 先初始化（建表 → 空库灌种子 → 索引 lore，三步都幂等），再起服务。
 # 放在 CMD 里而不是另写 entrypoint.sh：Windows 上 .sh 会被 git 换成 CRLF 行尾，
 # 进了容器 shebang 就废了——用 Python 起 Python，绕开这个坑。
