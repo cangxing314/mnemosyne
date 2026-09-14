@@ -113,7 +113,7 @@ def get_lore_collection():
 
 
 def index_lore() -> None:
-    """把 26 条 lore 全量索引进 Chroma（幂等：库里非空就跳过）。
+    """把 28 条 lore 全量索引进 Chroma（幂等：库里非空就跳过）。
 
     与 index_memory 的关键区别：这里传了 documents——
     lore 没有 SQLite 表，原文必须存在 Chroma 里，检索时直接取回。
