@@ -14,6 +14,9 @@ env/
 
 # Project data (databases, vector index) — regenerate locally
 data/*.db
+# SQLite 的 WAL 附属文件：进程被强杀时留下 -wal / -shm，上面那条 *.db 匹配不到
+data/*.db-wal
+data/*.db-shm
 data/*.sqlite
 data/*.sqlite3
 data/chroma/
@@ -37,3 +40,5 @@ Thumbs.db
 
 # 本地工作文档（方案修订、自省、学习笔记）——仅本地保留，不进面试展示仓库
 docs/
+
+.workbuddy/

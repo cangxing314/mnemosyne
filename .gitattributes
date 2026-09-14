@@ -4,6 +4,7 @@
 # shebang 失效、`\` 续行断掉，是"本地好好的、别人克隆下来构建就炸"的经典原因。
 # 只覆盖构建相关文件，不动仓库其他文件的既有行为。
 Dockerfile text eol=lf
+Makefile text eol=lf
 *.sh text eol=lf
 docker-compose.yml text eol=lf
 .dockerignore text eol=lf
