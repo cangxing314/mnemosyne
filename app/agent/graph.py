@@ -10,7 +10,7 @@
     decide 决策：LLM 带工具说明书判断——调工具还是直接回复
     act 行动：执行 LLM 选中的工具，结果回灌
     respond 回复：按人设生成老陈的话
-    reflect 反思：对话后抽取新记忆（D6 实现）
+    reflect 反思：对话后抽取新记忆
 """
 import sqlite3
 import json
@@ -42,17 +42,17 @@ from app.world.state import get_world_state, update_relationship
 #  默认的 load_dotenv() 不覆盖已存在的环境变量 → 坏 key 压住 .env 的好 key → 401）
 load_dotenv(override=True)
 
-# 开发大脑：DeepSeek（GLM-5.3 余额不足触发备胎预案，见自省文档坑 15）。
+# 开发大脑：DeepSeek。
 # 抽成常量：原先三处各写一遍，D11 sweep 换模型时漏改一处就会出现"半个模型混跑"的假数字。
 # 用官方名而非旧别名 "deepseek-chat"——9/11 实测 resp.model 返回 deepseek-flash，
-# 官方页也只列 deepseek-flash / deepseek-v4-pro，别名随时可能下线（自省坑 53）。
+# 官方页也只列 deepseek-flash / deepseek-v4-pro，别名随时可能下线。
 #
 # D11 起三个都可以用环境变量覆盖（跨模型 sweep 用）；**不设环境变量时默认值与原来完全一致**，
 # 所以正常跑评测/起服务的行为一个字节都没变。
 #   MNEMOSYNE_MODEL     模型 id        默认 deepseek-flash
 #   MNEMOSYNE_BASE_URL  接口地址       默认 https://api.deepseek.com
 #   MNEMOSYNE_API_KEY   密钥           默认取 DEEPSEEK_API_KEY
-# ⚠️ 下面这个 client 是**模块 import 时**就建好的：同一个进程里事后改 os.environ 不起作用。
+# 下面这个 client 是**模块 import 时**就建好的：同一个进程里事后改 os.environ 不起作用。
 #    sweep 必须一个模型起一个子进程（见 scripts/sweep.py），不能在一个进程里循环换模型。
 MODEL_NAME = os.getenv("MNEMOSYNE_MODEL", "deepseek-flash")
 MODEL_BASE_URL = os.getenv("MNEMOSYNE_BASE_URL", "https://api.deepseek.com")
@@ -69,10 +69,10 @@ MODEL_RETRIES = int(os.getenv("MNEMOSYNE_RETRIES", "2"))       # 失败自动重
 client = OpenAI(base_url=MODEL_BASE_URL, api_key=MODEL_API_KEY,
                 timeout=MODEL_TIMEOUT, max_retries=MODEL_RETRIES)
 
-# ══════════ 摘要层参数（方案 5.1 第②层：有损压缩）══════════
+# ══════════ 摘要层参数（有损压缩）══════════
 # 滚雪球：每 SUMMARY_EVERY_TURNS 轮，把"旧摘要 + 最近这段对话"交给 LLM
 # 合并重压成一段 ≤200 字的新摘要，用同一个 key 覆盖旧版（旧的自动沉底）。
-# 阈值 5 是方案原文。注意：评测场景最长 3 轮 → 现有 300 runs 矩阵踩不到这个门槛，
+# 阈值 5 沿用设计稿。评测场景最长 3 轮 → 现有 300 runs 矩阵踩不到这个门槛，
 # 数字不受影响；真实会话（CLI 的 turn_count / 网页的 history）会一直涨，触发成立。
 SUMMARY_EVERY_TURNS = 5
 SUMMARY_KEY = "summary"          # 固定 key：滚雪球靠"同 key 覆盖"实现
@@ -91,7 +91,7 @@ class GraphState(TypedDict):
     跟 turn 不是一个概念，别混用（CLI 曾把轮次填进 turn，导致第 3 轮后工具被禁）。
     llm_ms / llm_tokens：本轮所有 LLM 调用的耗时与 token 累计（decide+act+respond+
     reflect 各自往上加），由 reflect 写进 turn_log 的 latency_ms/tokens 两列——
-    D9 报告的 P50/P95 延迟与单场景成本取的就是这两个数。
+    评测报告的 P50/P95 延迟与单场景成本取的就是这两个数。
     """
     player_id: int
     user_message: str
@@ -303,7 +303,7 @@ def _strip_tool_text(text: str) -> str:
     """删掉混进台词的工具调用文本（respond 手里没工具时的跑偏产物）。
 
     respond 不传 tools，模型"还想调工具"就只剩打字一条路，于是台词里混进
-    <tool_call>update_quest{...}</tool_call>（9/12 D3 实测，玩家能直接看到）。
+    <tool_call>update_quest{...}</tool_call>（实测：玩家能直接看到）。
     NO_TOOL_RULE 是主防线，这里是兜底——模型偶尔不听。
     只认工具调用的固定形态，不碰正常台词。
     """
@@ -407,7 +407,7 @@ def _maybe_summarize(round_no: int, user_id: str, history: str, acc: dict) -> No
         index_memory(new_mem)      # 摘要也进向量库（它会作为一条记忆被检索到）
 
 
-# reflect 占位节点（D6 实现：对话后抽取新记忆写入记忆库）
+# reflect 节点：对话后抽取新记忆写入记忆库
 def reflect(state: GraphState) -> dict:
     """反思节点：从本轮对话抽取值得记的事实，写进长期记忆。
 
@@ -475,7 +475,7 @@ def reflect(state: GraphState) -> dict:
         user_message=state["user_message"],
         npc_reply=state.get("npc_reply", ""),
         # 记**本轮调过的全部工具**（逗号分隔），不是最后一个——一轮内可能先记线索
-        # 再给信物（D3 实测），只留最后一个会让"调过什么"失真（坑 54 的取证需要）。
+        # 再给信物（实测），只留最后一个会让"调过什么"失真。
         tool_name=",".join(state.get("used_tools", [])) or None,
         facts=facts,
         trust_delta=delta,
@@ -528,10 +528,10 @@ def build_graph(use_checkpoint: bool = True):
         saver = SqliteSaver(conn)
         return graph.compile(checkpointer=saver)
     return graph.compile()
-# ① 打开一个到 checkpoints.db 文件的"连接"（conn = connection）。
+# 打开一个到 checkpoints.db 文件的"连接"（conn = connection）。
 #    这个文件是存档库。check_same_thread=False = 允许不同线程共用这个连接
 #    （Web 服务里每个请求在独立线程跑，不加这句多请求会炸）
-# ② 把"连接"包一层，变成 LangGraph 认识的"存档器"——
+# 把"连接"包一层，变成 LangGraph 认识的"存档器"——
 #    存档器知道怎么把 state 写进这个库、怎么读出来
-# ③ 编译图时把存档器挂上——从这一刻起，图每跑一轮，
+# 编译图时把存档器挂上——从这一刻起，图每跑一轮，
 #    state 自动被 saver 存进 checkpoints.db

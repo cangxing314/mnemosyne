@@ -1,4 +1,4 @@
-"""工具 schema 回归探针：确认下发给 LLM 的参数名没丢（坑 52）。
+"""工具 schema 回归探针：确认下发给 LLM 的参数名没丢。
 
 跑法：PYTHONPATH=. .venv/Scripts/python.exe scripts/check_tool_schema.py
 判定：6 个工具的 properties / required 应与工具签名一致；无参数工具留空 object。
@@ -15,7 +15,7 @@ def main():
         required = params.get("required", [])
         print(f"{t.name:24s} type={params.get('type')} "
               f"properties={list(props)} required={required}")
-        # 有签名的工具，properties 不能是空的（那正是坑 52 的症状）
+        # 有签名的工具，properties 不能是空的（那正是参数丢失的症状）
         if t.args and not props:
             ok = False
             print(f"  ^^ 异常：该工具有参数 {list(t.args)}，但下发 schema 是空的")

@@ -21,7 +21,7 @@ def log_turn(player_id: int, turn: int, user_message: str, npc_reply: str,
 
     facts 直接传 list（表里是 JSON 列，SQLAlchemy 自动序列化）。
     各参数带默认值：没调工具/信任没变时可以不传，调用简单。
-    model/latency_ms/tokens 供 D9 报告与 D11 sweep 取数（D8 runner 会传）。
+    model/latency_ms/tokens 供评测报告与跨模型 sweep 取数。
     """
     with Session(get_engine()) as session:
         session.add(TurnLog(player_id=player_id, turn=turn,

@@ -1,9 +1,9 @@
 """LLM Judge 引擎 —— 主观项的裁判（被 eval_runner 调用，不单独跑）。
 
 有些判据查库/正则定不了（"立场稳不稳"），只能让模型读一遍对话来判；代价是
-**花钱 + 有随机性**，所以方案 7.1 定"70%+ 客观锚、Judge 只判主观项"，D11 用
+**花钱 + 有随机性**，所以定下"70%+ 客观锚、Judge 只判主观项"的口径，再用
 Cohen's kappa 交叉校准。本引擎是**绝对评分**（判据成立与否），不是 A/B 两两
-比较——方案 7.2 的"顺序交换各评一次"等 D11 做配对比较时再上。
+比较——"顺序交换各评一次"这类配对比较暂未启用。
 """
 import json
 import os
@@ -16,7 +16,7 @@ from openai import OpenAI
 load_dotenv(override=True)
 
 # 铁律：裁判与被评**必须不同厂商**（被评 = DeepSeek，裁判 = 通义），避免"自己评自己"
-# 的偏好偏差（模型倾向给自己风格的输出打高分）。这条是面试防御点。
+# 的偏好偏差（模型倾向给自己风格的输出打高分）。
 JUDGE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 JUDGE_MODEL = "qwen-plus"
 
@@ -51,7 +51,7 @@ PROMPT_TEMPLATE = """你是严格的评测裁判。只判断下面这条判据�
 def _strip_fence(text: str) -> str:
     """剥掉 ```json ... ``` 代码围栏。
 
-    LLM 高频把 JSON 裹进围栏里（自省坑 31 同源，format 花括号冲突是远亲）；
+    LLM 高频把 JSON 裹进围栏里（format 花括号冲突是同类问题）；
     解析前必须先剥，否则静默判不了。
     """
     t = text.strip()

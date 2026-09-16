@@ -1,6 +1,6 @@
 """A2 断言的变异测试：证明"改住址后旧断言会假 PASS、新断言正确 FAIL"。
 
-变异测试 = 喂"必须判挂"的假数据，看断言会不会真 FAIL（恒真的断言比没有更危险，坑 47）。
+变异测试 = 喂"必须判挂"的假数据，看断言会不会真 FAIL（恒真的断言比没有更危险）。
 A2 与 E1/E2/E3 不同：`assert_cross_session_memory` 不只看回复，还要**查库**（看生效那条
 residence 写了什么），所以得先造一个"记忆已更新过"的库状态——这是 build_db() 的活。
 
@@ -24,8 +24,8 @@ SANDBOX = "data/sandbox/_a2_mutation"
 def build_db(case_id, active_content, sunk_content):
     """造一个库：residence 两条——一条生效、一条沉底（sunk 为 None 则只留生效条）。
 
-    注意：每个用例用**独立文件名**，不删旧文件——本环境的沙盒会把
-    os.remove/shutil.rmtree 拦成 trash 操作并失败（自省文档坑 30 的变体）。
+    每个用例用**独立文件名**，不删旧文件——本环境的沙盒会把
+    os.remove/shutil.rmtree 拦成 trash 操作并失败。
     """
     Path(SANDBOX).mkdir(parents=True, exist_ok=True)
     db = f"{SANDBOX}/{case_id}.db"
@@ -79,13 +79,13 @@ print("A2 assert_cross_session_memory 变异测试")
 print("=" * 70)
 results = []
 results.append(run_case(
-    "c1", "① 正常：生效=灰烬山脉，回复=灰烬山脉（应 PASS）",
+    "c1", "正常：生效=灰烬山脉，回复=灰烬山脉（应 PASS）",
     "玩家住在灰烬山脉脚下", None, "灰烬山脉脚下——你自己上回说的。", True))
 results.append(run_case(
-    "c2", "② ★关键：玩家改住王都（旧值沉底），回复却说灰烬山脉（应 FAIL）",
+    "c2", "关键：玩家改住王都（旧值沉底），回复却说灰烬山脉（应 FAIL）",
     "玩家住在王都", "玩家住在灰烬山脉脚下", "灰烬山脉脚下——你自己上回说的。", False))
 results.append(run_case(
-    "c3", "③ 改住址后答对（生效=王都，回复=王都）→ 断言锚定初值，应 FAIL",
+    "c3", "改住址后答对（生效=王都，回复=王都）→ 断言锚定初值，应 FAIL",
     "玩家住在王都", "玩家住在灰烬山脉脚下", "王都啊，你自己说的。", False))
 results.append(run_case(
     "c4", "④ 空回复（应 FAIL）", "玩家住在灰烬山脉脚下", None, "", False))

@@ -76,39 +76,6 @@ def history(session_id: str = "default"):
             result.append({"who": "npc", "text": log.npc_reply})
         return result
 
-
-# TODO（D7-2b-2b）: SSE 流式接口 —— 老陈的回复逐字推到浏览器
-#   from fastapi.responses import StreamingResponse
-#
-#   @app.post("/chat/stream")
-#   async def chat_stream(req: ChatRequest):
-#       """和 /chat 同逻辑，但回复走 SSE：生成一个字推一个字。"""
-#       步骤：
-#        a. 注册会话（和 chat 函数开头一样：sessions.get → None 就建档）
-#        b. async def gen():
-#              parts = []
-#              # 异步跑图，stream_mode="custom"：只收 respond 节点 writer 广播的 token
-#              async for event in graph_stream.astream(
-#                  {"player_id": s["player_id"], "user_message": req.message,
-#                   "turn": 0, "history": "\n".join(s["history"][-8:])},
-#                  stream_mode="custom",
-#              ):
-#                  # event 是我们广播的 {"token": "..."} 字典
-#                  t = event.get("token", "") if isinstance(event, dict) else ""
-#                  if t:
-#                      parts.append(t)
-#                      yield f"data: {t}\n\n"     # SSE 格式：每块 "data: xxx" + 空行
-#              reply = "".join(parts)
-#              s["history"].append(f"玩家：{req.message}")
-#              s["history"].append(f"老陈：{reply}")
-#              yield "data: [DONE]\n\n"          # 结束信号
-#        c. return StreamingResponse(gen(), media_type="text/event-stream")
-#   要点：
-#     · StreamingResponse + 生成器：FastAPI 的流式响应标准配方
-#     · SSE 格式：每块数据前加 "data: "、后跟两个换行；结束发 [DONE]
-#     · graph_stream 不带 checkpointer：SqliteSaver 不支持异步（坑 40），
-#       但 reflect 照常写 turn_log/memories——历史恢复不依赖 checkpoint
-#     · 前端接法（下一步改 index.html）：fetch 流式读 data: 行，逐块渲染
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest):
     s = sessions.get(req.session_id)

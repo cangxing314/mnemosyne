@@ -5,8 +5,8 @@ seed() 只干一件事：往空库里放进"开局的世界"——
 
 设计要点：
   · seed 自己不开会话（依赖注入）：会话由调用方传入，
-    评测跑批（D8 沙盒 DB）时传临时库的 session，同一个 seed 两处可用
-  · 角色定案后（D2b）只改这个文件的内容，schema 与读取逻辑一行不动
+    评测跑批（沙盒 DB）时传临时库的 session，同一个 seed 两处可用
+  · 角色定案后只改这个文件的内容，schema 与读取逻辑一行不动
   · flush 拿自增 id：Relationship 的外键要用 player.id，
     必须先让数据库执行 INSERT 生成 id（add 只是记账，flush 才发给库）
 """

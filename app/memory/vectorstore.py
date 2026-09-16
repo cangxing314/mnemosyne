@@ -63,10 +63,10 @@ def index_memory(mem: Memory) -> None:
 
 def retrieve(query: str, user_id: str, k: int = 5,
              time_decay: bool = True, importance: bool = True) -> list[Memory]:
-    """按语义找该玩家最相关的 k 条记忆（方案 5.3：相似度 × 时间衰减 × 重要性加权）。
+    """按语义找该玩家最相关的 k 条记忆（相似度 × 时间衰减 × 重要性加权）。
 
     流程：多捞 3 倍候选 → 三个因子相乘重排 → 取 top-k。
-    time_decay / importance 是消融开关（D11：关掉某因子看通过率变化）。
+    time_decay / importance 是消融开关（关掉某因子看通过率变化）。
     """
     col = get_collection()
     result = col.query(

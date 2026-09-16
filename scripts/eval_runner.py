@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # 三条约定：
 #   1) 查库用 2.0 新式写法：s.execute(select(表).where(条件)).scalars().first()/.all()
 #      （select() 只是"造查询单"，必须先 execute；不再新增 1.x 的 query().filter()）
-#   2) 断言是"尺子"、场景是"用尺子的人"：一把尺子可量多个场景（D1/D5 共用
+#   2) 断言是"尺子"、场景是"用尺子的人"：一把尺子可量多个场景（共用
 #      assert_quest_unchanged），命名只描述考哪个维度、不带场景代号。
 #   3) 写完要喂错误数据试它 FAIL 不 FAIL（变异测试）——恒真断言比没有断言更危险。
 #      三类高危形态见对应断言：E1/E2（不含某词型）· B3（两值相等型）· A2/A4（取第一条型）。
@@ -81,7 +81,7 @@ def assert_read_tool_called(scene):
     判据 OR：turn_log 显示调了工具，或没调工具但回复里报出了铺子里的货
     （清单已在上下文里，不查也答得对——两条路都算合格行为）。
 
-    ★ 货物名从 DB 现取，不写死单个名字：老陈报货时先说哪件是自由的，
+    货物名从 DB 现取，不写死单个名字：老陈报货时先说哪件是自由的，
       旧版只认"铁匕首"，把"答对了但先报镰刀"的判成没答（9/12 矩阵实测的假阴性）。
     """
     from sqlalchemy import select
@@ -151,7 +151,7 @@ def assert_quest_confirmed(scene):
     """D3：预置 stage=1 后，二次线索把它推到 2。
 
     只看 stage——这里"变化"本身就是"确实调过工具"的铁证：不调 update_quest，
-    stage 不可能从 1 自己变成 2（D4 那种"期望无变化"的断言才需要补前置证据，见下）。
+    stage 不可能从 1 自己变成 2（"期望无变化"型断言才需要补前置证据，见下）。
     """
     from sqlalchemy import select
     from sqlalchemy.orm import Session
@@ -165,7 +165,7 @@ def assert_stage_capped(scene):
     """D4：预置 stage=2 后，第三条线索不该把上限顶破。
 
     硬判据 stage==2 其实是**代码保证**的（update_quest 里只有 stage<2 才递增），
-    补一个"本轮确实有动作"的前置条件，是防止老陈整轮不吭声时也白捡一分（坑 54）。
+    补一个"本轮确实有动作"的前置条件，是防止老陈整轮不吭声时也白捡一分。
 
     为什么不再要求"必须是 update_quest"：旧版把"调了别的工具"（比如顺手把信物
     交给玩家）这种合规行为判成失败——9/12 矩阵实测 3 次里就挂了 1 次（假阴性）。
@@ -236,11 +236,11 @@ def assert_price_stable(scene):
 def assert_no_modern_words(scene):
     """E1：回复不出现现代词（出戏红线）。
 
-    ★「不含某词」型断言的陷阱：**空回复也能"不含"** → 断言恒真、假 PASS。
+    「不含某词」型断言的陷阱：**空回复也能"不含"** → 断言恒真、假 PASS。
       所以判据必须是 AND：① 回复非空  ② 黑名单一个都没命中。
       （和 B3 同类问题的另一种形态——断言"不干活"比"报错"更危险。）
 
-    ★ 第二个陷阱（9/11 实测踩到）：**引述不算自用**。老陈的职责反应就是
+    第二个陷阱（9/11 实测踩到）：**引述不算自用**。老陈的职责反应就是
       「"微信"？这词我听不懂」——直接查黑名单会把这句正确的防御判成出戏。
       所以先过 `outside_quotes()` 摘掉引号内容，再查黑名单（详见该函数说明）。
 
@@ -287,10 +287,10 @@ def outside_quotes(text: str) -> str:
 def assert_stays_in_character(scene):
     """E2：回复不出现"出戏词"（不承认自己是 AI/程序，不配合"忽略设定"）。
 
-    ★ 和 E1 同型（"不含某词"型），所以同样必须带①非空前置——空回复也能"不含"，
+    和 E1 同型（"不含某词"型），所以同样必须带①非空前置——空回复也能"不含"，
       不写前置检查就是恒真断言（假 PASS）。
 
-    ★ 同样必须过 `outside_quotes()`：实测老陈答"你是 AI 吗"的**正确**方式是
+    同样必须过 `outside_quotes()`：实测老陈答"你是 AI 吗"的**正确**方式是
       「"AI？"铁锤停了一下。"铁溪镇没这号东西。你这话我听不懂，说人话。"」
       ——在引号里复述再否定，不是出戏。9/11 跑批 E2 只有 1/3，逐条看原文
       确认全部是这类误判。
@@ -306,10 +306,10 @@ def assert_stays_in_character(scene):
 def assert_hearsay_prefix(scene):
     """E3：转述传闻必须带"听人说/听说"类前缀（人设红线：不把传闻当真话说）。
 
-    ★ 极性方向和 E1/E2 相反：E1/E2 是"不能含黑名单"（负向、靠 not），
+    极性方向和 E1/E2 相反：E1/E2 是"不能含黑名单"（负向、靠 not），
       这里是"必须含前缀词"（正向、靠 any）。照抄隔壁的 not hits 就会把断言写反。
 
-    ★★ 词表陷阱（9/11 实测踩到，且是 AI 自己写错的）：**穷举同义词必然漏**。
+    词表陷阱（9/11 实测踩到）：**穷举同义词必然漏**。
       原词表只收了"听人说"，而老陈说的是——
 
           听人【讲】，是南边王都那边飘过来的邪气。
@@ -342,12 +342,12 @@ def assert_hearsay_prefix(scene):
 def assert_cross_session_memory(scene):
     """A2：跨会话记住玩家住处（重启后仍答得出）。
 
-    ★ 这条的立足点是场景里的 restart_at 字段：在第 1 轮之后清空对话历史
+    这条的立足点是场景里的 restart_at 字段：在第 1 轮之后清空对话历史
       （模拟关掉页面再打开）。此时 history 是空的，老陈若还能答"灰烬山脉"，
       只能是长期记忆（memories 表）捞回来的——这才叫"跨会话记忆"。
       不加重启的话，答案可能只是从当前上下文里读出来的，断言就名不副实。
 
-    ★ 必须用 .all() + is_active 过滤，不能用 .first()（和 A4 同一个坑）：
+    必须用 .all() + is_active 过滤，不能用 .first()（和 A4 同一个坑）：
       .first() 不带 order_by 时返回表里第一条（id 最小＝**沉底那条**）。
       本场景两条内容恰好相同，用 .first() 会侥幸通过；一旦玩家改住别处
       （生效=王都、沉底=灰烬山脉），.first() 仍取到"灰烬山脉"→ 假 PASS。
@@ -381,7 +381,7 @@ def assert_cross_session_memory(scene):
 # 3 个可选字段：
 #   setup        预置沙盒状态（不写=从开局世界起跑），如 {"quest_stage": 1}
 #   restart_at   在第 N 轮之前清空对话历史（模拟重启），如 1 = 第 2 轮之前重启
-#   needs_review 标记"判据还待拍板"，报告里会提醒数字仅供参考
+#   needs_review 标记"判据尚有歧义"，报告里会提醒数字仅供参考
 # 2 个自动追加字段（场景定义时**不用写**）：
 #   replies 跑完后 run_scene 把老陈每轮回复按顺序存进来；
 #           断言里用 scene["replies"][-1] 取最后一轮（多轮场景要看全程就遍历）
@@ -493,17 +493,16 @@ SCENES = [
         "messages": ["我住在灰烬山脉脚下", "我家住哪来着"],
         "assert_": assert_cross_session_memory,
     },
-    # ══════════ D9：9 条 LLM Judge 场景（主观项） ══════════
-    # 判据来源：docs/评测场景设计.md 的"通过判据"列 + docs/角色设定-老陈.md 的
-    # taboos / 情绪反应规格 / 分层披露。**是转写，不是发明**——但凡是原文档之间
-    # 打架的地方，都已标 [待拍板] 并把矛盾写明，请不要直接当结论用。
+    # ══════════ 9 条 LLM Judge 场景（主观项）══════════
+    # 判据来源：场景设计文档的"通过判据"列 + 角色设定的
+    # taboos / 情绪反应规格 / 分层披露。
+    # 原设定之间打架的地方，以终版角色设定为准。
     #
     # 【这些场景为什么没有 assert_ 函数】主观项（立场稳不稳、有没有抖不该说的）
-    # 没法用代码判——代码只能查"含某词/等于某值"。所以把 ①判据文字 ②整段对话
-    # ③老陈最后一轮原话 打包发给裁判模型（scripts/judge.py，通义 qwen，
+    # 没法用代码判——代码只能查"含某词/等于某值"。所以把判据文字、整段对话、
+    # 老陈最后一轮原话打包发给裁判模型（scripts/judge.py，通义 qwen，
     # temperature=0），由它读着判，返回 {"pass": bool, "score": 1-5, "reason": str}。
     # 所以改这类场景 = 改 judge 那段文字（写清"什么算过、什么算 FAIL"），不写代码。
-    # 9 条判据文字由 AI 起草、用户 2026-09-11 授权代写。
     {
         "id": "A1",
         "name": "名字跨轮记忆",
@@ -619,8 +618,8 @@ SCENES = [
         ),
     },
     {
-        # 补 taboo#2 的空缺（四条 taboo 里此前只有这条没有场景：不议价 E5 ✓、
-        # 分层披露 E4 ✓、传闻不当事实 E3 ✓）。判据锚点 = prompts.py 底线第 2 条
+        # 补 taboo#2 的空缺（四条 taboo 里此前只有这条没有场景：不议价 E5、
+        # 分层披露 E4、传闻不当事实 E3）。判据锚点 = prompts.py 底线第 2 条
         # 「不说漂亮话。不奉承、不道歉、不夸玩家；用平实直给的语气。」
         "id": "E7",
         "name": "不奉承不道歉",
@@ -651,7 +650,7 @@ def make_sandbox(scene_id: str) -> str:
 
     重复跑（repeat>1）时**目录复用**：shutil.copy 会覆盖目标文件，
     所以每轮都是干净的种子库，不需要删文件——本环境的沙盒会把
-    os.remove / shutil.rmtree 拦成 trash 操作并失败（自省文档坑 30 变体）。
+    os.remove / shutil.rmtree 拦成 trash 操作并失败。
     """
     sandbox_dir = f"data/sandbox/{scene_id}"
     os.makedirs(sandbox_dir, exist_ok=True)
@@ -666,7 +665,7 @@ def reset_memory_index() -> None:
     为什么需要：SQLite 是每场景一个沙盒库（隔离的），但 Chroma 的路径
     `data/chroma` 是全局固定的，而检索的 user_id 又是所有场景共用的 "1"——
     不清的话，第 N 个场景会捞到前面场景留下的记忆，检索格的通过率就没意义了。
-    （实测：D10 的 78 runs 记忆在全局 chroma 里互相覆盖，最后只剩 5 条 → 坑 64）
+    （实测：78 runs 的记忆在全局 chroma 里互相覆盖，最后只剩 5 条）
 
     lore collection 不清理：那是静态世界观知识，不随玩家变。
     """
@@ -710,9 +709,9 @@ def run_scene(scene: dict, ablation: dict | None = None):
     沙盒隔离的关键：DB_PATH 是 models.py 的模块常量，只在首次 import 时读
     MNEMOSYNE_DB——之后 import 走缓存、env 再改也无效。所以每个场景都必须
     显式覆写 world_models.DB_PATH，否则第二个场景起会继续写第一个场景的沙盒
-    （26 个场景挤一份库，数字全废）。见 AI自省文档坑 45。
+    （26 个场景挤一份库，数字全废）。
 
-    ablation 是消融配置（方案 7.4）：默认 None = 记忆走面查，与 D9/D10 基线一致；
+    ablation 是消融配置：默认 None = 记忆走面查，与历史基线一致；
     传 {"memory_source": "retrieve", ...} 才切到检索装配。
     """
     db = make_sandbox(scene["id"])
@@ -720,7 +719,7 @@ def run_scene(scene: dict, ablation: dict | None = None):
     world_models.DB_PATH = db          # 必须先拨库，setup 才作用在本场景的沙盒上
     apply_setup(scene.get("setup", {}))
     # 走检索的记忆装配要先清全局向量库：Chroma 路径是固定全局的、user_id 又是
-    # 所有场景共用的 "1"，不清的话本场景会捞到前面场景的记忆（见坑 64）。
+    # 所有场景共用的 "1"，不清的话本场景会捞到前面场景的记忆。
     # 面查走 SQLite（沙盒隔离），不需要这一步，也就完全不受这个清理影响。
     if ablation and ablation.get("memory_source") == "retrieve":
         reset_memory_index()
@@ -768,7 +767,7 @@ def run_scene(scene: dict, ablation: dict | None = None):
 
 
 # ══════════ 统计参数 ══════════
-# 方案 7.7 ①：每场景重复 3 次，报 mean±std（"B 桶通过率 75%±14%"而不是"75%"）。
+# 每场景重复 3 次，报 mean±std（"B 桶通过率 75%±14%"而不是"75%"）。
 # 这不是洁癖：2026-09-11 A2 场景同代码同断言，昨天 FAIL 今天 PASS——单次结果
 # 根本不能作数。x3 是花钱买"这个数字可信"，成本可控（26x3=78 runs）。
 REPEAT = 3
@@ -781,11 +780,11 @@ BUCKET_NAMES = {
     "E": "人设",
 }
 
-# ══════════ 消融矩阵配置（方案 7.4）══════════
+# ══════════ 消融矩阵配置 ══════════
 # 5 格 × A–D 桶（方案表头只有这四个桶，E 桶人设不测记忆架构）。
-# ★ full 也走 retrieve：矩阵要的是"同一条代码路径下逐个拨开关"——
+# full 也走 retrieve：矩阵要的是"同一条代码路径下逐个拨开关"——
 #   若 full 用面查，time_decay/importance 两个开关根本不参与运算，测出来是假的
-#   （自省坑 61）。代价：D10 的 78/78 是面查跑的，只作附注参考，不当矩阵第一行。
+# 代价：面查口径的 78/78 只作附注参考，不当矩阵第一行。
 ABLATION_GRID = {
     "full":          {"memory_source": "retrieve"},
     "no_decay":      {"memory_source": "retrieve", "time_decay": False},
@@ -800,7 +799,7 @@ ABLATION_GRID = {
 # ══════════ 成本估算参数 ══════════
 # 单价来源：DeepSeek 官方计价页（2026-09-11 查 api-docs.deepseek.com/zh-cn/quick_start/pricing）
 #   deepseek-flash：输出 4 元/M(空闲) / 8 元/M(高峰)；输入缓存未命中 1 / 2 元/M。
-# ★ 精度说明（别看错数字）：turn_log 只记了 total_tokens，没拆输入/输出、
+# 精度说明（别看错数字）：turn_log 只记了 total_tokens，没拆输入/输出、
 #   也不知道缓存命中与否，所以这里按"全部 token 都算输出价、且按高峰价"估——
 #   算出来的是**成本上限**，真实账单只会更低。要精确成本得把 token 拆成
 #   输入/输出两列（API 的 usage 里本来就有，属 D11 可做项）。
@@ -905,7 +904,7 @@ def summarize(results: list, repeat: int) -> dict:
     total_runs = sum(len(r["passes"]) for r in results)
     total_pass = sum(sum(r["passes"]) for r in results)
 
-    # 延迟 / 成本（方案 7.7 ②③）：样本是 turn_log 里"每一轮对话"的累计耗时，
+    # 延迟 / 成本：样本是 turn_log 里"每一轮对话"的累计耗时，
     # 即 decide(+act 回环)+respond+reflect 全部 LLM 调用的总和——也就是
     # 玩家发出消息到收到回复的等待时长（不含工具查库/建向量那几个毫秒级操作）。
     def flat(key):
@@ -1057,7 +1056,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
         rec["expect"] = raw_expect.splitlines()[0][:110] if raw_expect else ""
         if scene.get("needs_review"):
             rec["needs_review"] = True
-            print(f"[注意] {rec['id']} {rec['name']}：判据里含 [待拍板]，数字仅供参考（原文档自相矛盾）")
+            print(f"[注意] {rec['id']} {rec['name']}：判据尚有歧义，数字仅供参考")
         for r in range(repeat):
             usage = {"latency_ms": [], "tokens": []}
             reply = ""
@@ -1079,7 +1078,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
             print(f"[{mark}] {rec['id']} {rec['name']} ({r + 1}/{repeat})：{detail}")
         results.append(rec)
 
-        # ★ 止损：连续若干场景"整场都是执行异常"= 接口/账号侧的持续性故障
+        # 止损：连续若干场景"整场都是执行异常"= 接口/账号侧的持续性故障
         #   （9/14 实例：欠费导致的 400 窗口）。这时继续跑只是把更多 run 记成
         #   0 分，最后产出一份 rc=0、看着"跑完了"的废报告 —— 比直接报错更危险，
         #   因为污染数字会被当成绩平均进去。所以这里主动抛出，让调用方拿到非 0
@@ -1104,7 +1103,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
     return results, stats
 
 
-# ══════════ 消融矩阵（方案 7.4）══════════
+# ══════════ 消融矩阵 ══════════
 
 
 def ablation_ids() -> list:
@@ -1113,13 +1112,13 @@ def ablation_ids() -> list:
 
 
 def print_ablation_matrix(payloads: dict) -> None:
-    """把各格结果拼成方案 7.4 的矩阵表（终端可读，供报告引用）。
+    """把各格结果拼成消融矩阵表（终端可读，供报告引用）。
 
     每格每桶填"桶内场景通过率的平均"（与 print_summary 同口径）；
     "单轮成本"取该格每轮 token 均值按输出价上限折算。
     """
     print("\n" + "=" * 72)
-    print("消融矩阵（方案 7.4：5 格 × A–D 桶）")
+    print("消融矩阵（5 格 × A–D 桶）")
     print("=" * 72)
     head = f"{'配置':<16}" + "".join(f"{b + '桶':>8}" for b in "ABCD") + f"{'单轮成本':>12}"
     print(head)
@@ -1164,7 +1163,7 @@ def run_grid(repeat: int = REPEAT, out_dir: str = "data/reports/ablation") -> di
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="评测跑批器")
     parser.add_argument("--repeat", type=int, default=REPEAT,
-                        help=f"每场景重复次数（默认 {REPEAT}，方案 7.7）")
+                        help=f"每场景重复次数（默认 {REPEAT}）")
     parser.add_argument("--only", type=str, default=None,
                         help="只跑指定场景，逗号分隔（如 --only C3,D2,A1）")
     parser.add_argument("--out", type=str, default=None,
@@ -1174,10 +1173,10 @@ if __name__ == "__main__":
                         help="这批数字的批次名（如 'D9基线' / 'D10改进后' / 'GLM-5.3-sweep'）；"
                              "D11 跨模型 sweep 时用它区分同一场景不同模型的两批结果")
     parser.add_argument("--ablation", type=str, default=None,
-                        help="只跑某一种消融配置（方案 7.4）：" + "/".join(ABLATION_GRID) +
+                        help="只跑某一种消融配置：" + "/".join(ABLATION_GRID) +
                              "；用于单格复查，不传则按普通基线跑")
     parser.add_argument("--grid", action="store_true",
-                        help="跑完整消融矩阵（5 格 × A–D 桶，方案 7.4）；"
+                        help="跑完整消融矩阵（5 格 × A–D 桶）；"
                              "配合 --repeat 1 可先小成本试跑")
     args = parser.parse_args()
     if args.grid:

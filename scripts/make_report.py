@@ -5,8 +5,8 @@
 
 跑法（项目根目录）：
   .venv\\Scripts\\python.exe scripts/make_report.py                      ← 取 data/reports 里最新的 JSON
-  .venv\\Scripts\\python.exe scripts/make_report.py data/reports/x.json -o docs/report.md
-  .venv\\Scripts\\python.exe scripts/make_report.py 新.json --compare 旧.json -o docs/对比.md
+  .venv\\Scripts\\python.exe scripts/make_report.py data/reports/x.json -o data/reports/report.md
+  .venv\\Scripts\\python.exe scripts/make_report.py 新.json --compare 旧.json -o data/reports/对比.md
 产物默认写到跟 JSON 同名的 .md。`--compare` 追加「前后对比」章节（D10 / D11 用）。
 """
 import argparse
@@ -128,7 +128,7 @@ def render(payload: dict, compare: dict | None = None) -> str:
     if payload.get("model"):
         note = f"（{payload['model_note']}）" if payload.get("model_note") else ""
         add(f"- 被评模型：`{payload['model']}`{note}")
-    add(f"- 每场景重复次数：**{payload['repeat']}**（方案 7.7 ①：单次结果不可作数）")
+    add(f"- 每场景重复次数：**{payload['repeat']}**（单次结果不可作数）")
     add(f"- 跑批用例：**{len(payload['scenes'])} 场景 / {payload['total_runs']} runs**")
     if judge:
         add(f"- 裁判模型：{judge['vendor']} `{judge['model']}`（temperature={judge['temperature']}）"
@@ -155,7 +155,7 @@ def render(payload: dict, compare: dict | None = None) -> str:
     add("|---|---|---|---|---|---|---|")
     for rec in payload["scenes"]:
         kind = "Judge" if rec["kind"] == "judge" else "客观锚"
-        review = " 📌待拍板" if rec.get("needs_review") else ""
+        review = " (待确认)" if rec.get("needs_review") else ""
         lat = rec.get("latencies", [])
         p50 = f"{sorted(lat)[len(lat) // 2]:.0f}ms" if lat else "—"
         tok = str(sum(rec.get("tokens", []))) if rec.get("tokens") else "—"
@@ -210,10 +210,10 @@ def render(payload: dict, compare: dict | None = None) -> str:
     add("1. **单次结果不可作数**：本项目已有实证——A2 场景同代码同断言，9/10 FAIL、9/11 三连 PASS。")
     add("   所以一切结论看 `repeat` 次的比例，不看去掉重复的「跑一次」。")
     add("2. **客观锚 vs Judge 的可信度不同**：客观锚查库/正则，确定性；Judge 有随机性，")
-    add("   需 D11 用 Cohen's kappa 交叉校准后才好当硬指标（方案 7.2）。")
+    add("   需用 Cohen's kappa 交叉校准后才好当硬指标。")
     add("3. **基线里的失败不等于「模型差」**：已知代码缺陷会成片拉低某些桶，")
-    add("   详见 `docs/AI自省与项目注意事项.md` 坑 52（工具参数 schema 被换成空对象 → 写工具全线失败）")
-    add("   与坑 55（ReAct 回环没接上 → 同一轮可能重复调工具）。D10 修完要重跑同一批对比。")
+    add("   （背景：工具参数 schema 曾被换成空对象 → 写工具全线失败）")
+    add("   （ReAct 回环曾没接上 → 同一轮可能重复调工具）。修完要重跑同一批对比。")
     add("")
     if compare:
         lines.extend(compare_section(payload, compare))

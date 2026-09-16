@@ -1,7 +1,7 @@
-"""D11 kappa 校准：读盲标表 + 答案表 -> 算 Cohen's kappa。
+"""kappa 校准：读盲标表 + 答案表 -> 算 Cohen's kappa。
 
 为什么不能只看一致率：
-  54 条里 AI 判了 51 条 PASS、3 条 FAIL。若你也几乎全判 PASS，
+  54 条里判官判了 51 条 PASS、3 条 FAIL。若你也几乎全判 PASS，
   "一致率"会冲到 94%+ —— 但那不代表你俩判得一样，只代表"PASS 太多了，
   闭着眼填 PASS 也能蒙对"。kappa 就是把"闭眼蒙"的那部分先扣掉：
       κ = (实际一致率 - 瞎猜期望一致率) / (1 - 瞎猜期望一致率)
@@ -66,8 +66,8 @@ def cohen_kappa(pairs: list) -> dict:
     """pairs = [(human_bool, judge_bool), ...] -> 各项指标。"""
     n = len(pairs)
     a = sum(1 for h, j in pairs if h and j)          # 都判 PASS
-    b = sum(1 for h, j in pairs if h and not j)      # 人 PASS / AI FAIL
-    c = sum(1 for h, j in pairs if not h and j)      # 人 FAIL / AI PASS
+    b = sum(1 for h, j in pairs if h and not j)      # 人 PASS / 判官 FAIL
+    c = sum(1 for h, j in pairs if not h and j)      # 人 FAIL / 判官 PASS
     d = sum(1 for h, j in pairs if not h and not j)  # 都判 FAIL
 
     po = (a + d) / n
@@ -139,12 +139,12 @@ def main():
     L.append(f"| κ 标准误（近似） | {st['se']:.3f} | 越小越稳 |")
     L.append("")
     L.append(f"- κ 的经验门槛：<0.2 差 / 0.2–0.4 一般 / 0.4–0.6 中等 / 0.6–0.8 较好 / >0.8 高度一致")
-    L.append(f"- 样本偏斜提醒：AI 判 PASS {st['a'] + st['c']} 条、FAIL {st['b'] + st['d']} 条。"
+    L.append(f"- 样本偏斜提醒：判官判 PASS {st['a'] + st['c']} 条、FAIL {st['b'] + st['d']} 条。"
              f"PASS 占比过高时 κ 本身方差大，**请与 PABAK 一起看**。")
     L.append("")
     L.append("## 混淆矩阵")
     L.append("")
-    L.append("|  | AI 判 PASS | AI 判 FAIL |")
+    L.append("|  | 判官判 PASS | 判官判 FAIL |")
     L.append("|---|---|---|")
     L.append(f"| **你判 PASS** | {st['a']} | {st['b']} |")
     L.append(f"| **你判 FAIL** | {st['c']} | {st['d']} |")

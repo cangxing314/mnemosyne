@@ -4,7 +4,7 @@
 #   make dev        初始化 + 起 Web 服务  →  http://127.0.0.1:8000
 #   make cli        命令行里直接和老陈聊
 #
-# ⚠️ 没装 make 也能跑项目——`make dev` 底下就是两行 python 命令，
+#  没装 make 也能跑项目——`make dev` 底下就是两行 python 命令，
 #    直接照 README 的「快速开始」抄即可。make 只是省事，不是前置条件。
 
 ifeq ($(OS),Windows_NT)

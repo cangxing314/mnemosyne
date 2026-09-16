@@ -21,7 +21,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
 
-# ① State：整个图共享的数据。
+#  State：整个图共享的数据。
 # Annotated[list, add_messages] 的意思是：
 #   每个节点返回 messages 时，LangGraph 会把新消息"追加"到旧消息后面（add_messages 干这事），
 #   而不是用新列表把旧列表整个覆盖掉。这是对话场景的标准写法。
@@ -29,7 +29,7 @@ class ChatState(TypedDict):
     messages: Annotated[list, add_messages]
 
 
-# ② Node：普通函数，入参是 state，返回值是 dict —— 要更新 state 里的哪些字段。
+#  Node：普通函数，入参是 state，返回值是 dict —— 要更新 state 里的哪些字段。
 def hear(state: ChatState) -> dict:
     """节点1：'听到'玩家说话。这里走个过场，什么都不改。"""
     return {}
@@ -41,7 +41,7 @@ def reply(state: ChatState) -> dict:
     return {"messages": [("assistant", f"这是我们说的第 {count} 句话")]}
 
 
-# ③ 建图 + 连边：START -> hear -> reply -> END
+#  建图 + 连边：START -> hear -> reply -> END
 builder = StateGraph(ChatState)
 builder.add_node("hear", hear)
 builder.add_node("reply", reply)
@@ -49,7 +49,7 @@ builder.add_edge(START, "hear")
 builder.add_edge("hear", "reply")
 builder.add_edge("reply", END)
 
-# ⑤ Checkpointer：把每步的 state 存进 data/checkpoints.db。
+#  Checkpointer：把每步的 state 存进 data/checkpoints.db。
 #    同一个 thread_id 再调 invoke 时，LangGraph 会从库里把旧 state 读回来接着算。
 os.makedirs("data", exist_ok=True)
 conn = sqlite3.connect("data/checkpoints.db", check_same_thread=False)
