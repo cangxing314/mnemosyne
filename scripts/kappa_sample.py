@@ -15,7 +15,7 @@
     已抽的前 36 条不动 → 已经标过的不作废
 
 盲标表**不含**判官的判定结果（否则不叫盲标）；对照答案另存
-data/reports/kappa_answer_key.json，等用户标完再用 kappa_calc.py 算一致性。
+data/reports/kappa_answer_key.json，标完再用 kappa_calc.py 算一致性。
 
 用法：
     python scripts/kappa_sample.py
@@ -127,7 +127,7 @@ def pick(cands: list, n: int = PER_SCENE) -> list:
         rest = [c for c in ordered if c not in sel]
         sel = sel + rest[:n - len(sel)]
     rnd = random.Random(SEED + len(cands))
-    rnd.shuffle(sel)                      # 打散，避免"按格聚堆"被用户看出规律
+    rnd.shuffle(sel)                      # 打散，避免按格聚堆、露出规律
     return sel[:n]
 
 

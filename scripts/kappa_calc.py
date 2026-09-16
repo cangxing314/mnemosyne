@@ -26,7 +26,7 @@ SHEET = os.path.join(BASE, "docs", "D11-kappa盲标表.md")
 KEY = os.path.join(BASE, "data", "reports", "kappa_answer_key.json")
 OUT = os.path.join(BASE, "data", "reports", "kappa_result.md")
 
-# 用户可能写英文或中文，全部宽容接受；FAIL 的写法必须先判，
+# 标注可能写英文或中文，全部宽容接受；FAIL 的写法必须先判，
 # 否则"不通过"会被 PASS 的"通过"误吞。
 FAIL_WORDS = ("FAIL", "不通过", "不符", "挂", "错", "否", "NO", "✗", "×", "X")
 PASS_WORDS = ("PASS", "通过", "符合", "过", "对", "是", "YES", "✓", "√", "O")
