@@ -33,7 +33,7 @@ from app.agent.tools import make_tools
 from app.agent.trace import log_turn
 from app.memory.models import Memory
 from app.memory.store import supersede, find_active
-from app.memory.vectorstore import index_memory, search_lore,retrieve
+from app.memory.vectorstore import index_memory, search_lore, retrieve
 from app.world.models import get_engine
 from app.world.state import get_world_state, update_relationship
 
@@ -528,10 +528,3 @@ def build_graph(use_checkpoint: bool = True):
         saver = SqliteSaver(conn)
         return graph.compile(checkpointer=saver)
     return graph.compile()
-# 打开一个到 checkpoints.db 文件的"连接"（conn = connection）。
-#    这个文件是存档库。check_same_thread=False = 允许不同线程共用这个连接
-#    （Web 服务里每个请求在独立线程跑，不加这句多请求会炸）
-# 把"连接"包一层，变成 LangGraph 认识的"存档器"——
-#    存档器知道怎么把 state 写进这个库、怎么读出来
-# 编译图时把存档器挂上——从这一刻起，图每跑一轮，
-#    state 自动被 saver 存进 checkpoints.db

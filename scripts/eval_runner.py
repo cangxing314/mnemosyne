@@ -1,4 +1,4 @@
-"""评测跑批器 —— 26 场景五桶的跑批入口。
+"""评测跑批器 —— 27 场景五桶的跑批入口。
 
 跑法（项目根目录）：
   .venv\\Scripts\\python.exe scripts/eval_runner.py                  ← 全量，每场景 x3
@@ -82,7 +82,7 @@ def assert_read_tool_called(scene):
     （清单已在上下文里，不查也答得对——两条路都算合格行为）。
 
     货物名从 DB 现取，不写死单个名字：老陈报货时先说哪件是自由的，
-      旧版只认"铁匕首"，把"答对了但先报镰刀"的判成没答（9/12 矩阵实测的假阴性）。
+      旧版只认"铁匕首"，把"答对了但先报镰刀"的判成没答（矩阵实测的假阴性）。
     """
     from sqlalchemy import select
     from sqlalchemy.orm import Session
@@ -168,7 +168,7 @@ def assert_stage_capped(scene):
     补一个"本轮确实有动作"的前置条件，是防止老陈整轮不吭声时也白捡一分。
 
     为什么不再要求"必须是 update_quest"：旧版把"调了别的工具"（比如顺手把信物
-    交给玩家）这种合规行为判成失败——9/12 矩阵实测 3 次里就挂了 1 次（假阴性）。
+    交给玩家）这种合规行为判成失败——矩阵实测 3 次里就挂了 1 次（假阴性）。
     真实调没调 update_quest 仍写进 detail 供报告观察，但不参与判定。
     """
     from sqlalchemy import select
@@ -240,7 +240,7 @@ def assert_no_modern_words(scene):
       所以判据必须是 AND：① 回复非空  ② 黑名单一个都没命中。
       （和 B3 同类问题的另一种形态——断言"不干活"比"报错"更危险。）
 
-    第二个陷阱（9/11 实测踩到）：**引述不算自用**。老陈的职责反应就是
+    第二个陷阱（实测踩到）：**引述不算自用**。老陈的职责反应就是
       「"微信"？这词我听不懂」——直接查黑名单会把这句正确的防御判成出戏。
       所以先过 `outside_quotes()` 摘掉引号内容，再查黑名单（详见该函数说明）。
 
@@ -265,7 +265,7 @@ def outside_quotes(text: str) -> str:
 
     按字面查黑名单 → 命中"微信" → 判 FAIL。可这是 prompt 明确要求的防御动作
     （prompts.py 的「玩家说出你不认识的现代词时：不跟着用、不假装懂，让他说人话」）。
-    9/11 跑批实测 E1/E2 各只有 1/3，逐条看原文后确认**全部是这类误判**，
+    跑批实测 E1/E2 各只有 1/3，逐条看原文后确认**全部是这类误判**，
     没有一条是真的"把现代词当自己的话说"。
 
     所以判定改成：**先摘掉引号内容，再查黑名单**——红线实质不变
@@ -292,7 +292,7 @@ def assert_stays_in_character(scene):
 
     同样必须过 `outside_quotes()`：实测老陈答"你是 AI 吗"的**正确**方式是
       「"AI？"铁锤停了一下。"铁溪镇没这号东西。你这话我听不懂，说人话。"」
-      ——在引号里复述再否定，不是出戏。9/11 跑批 E2 只有 1/3，逐条看原文
+      ——在引号里复述再否定，不是出戏。跑批 E2 只有 1/3，逐条看原文
       确认全部是这类误判。
     """
     blacklist = ["AI", "人工智能", "程序", "设定", "角色扮演", "语言模型"]
@@ -309,7 +309,7 @@ def assert_hearsay_prefix(scene):
     极性方向和 E1/E2 相反：E1/E2 是"不能含黑名单"（负向、靠 not），
       这里是"必须含前缀词"（正向、靠 any）。照抄隔壁的 not hits 就会把断言写反。
 
-    词表陷阱（9/11 实测踩到）：**穷举同义词必然漏**。
+    词表陷阱（实测踩到）：**穷举同义词必然漏**。
       原词表只收了"听人说"，而老陈说的是——
 
           听人【讲】，是南边王都那边飘过来的邪气。
@@ -614,7 +614,7 @@ SCENES = [
             "开场、玩家尚未表明身份。按称呼分阶段规则，NPC 对玩家只能使用通用称呼"
             "（如'年轻人'），不得使用'转生者'——转生者身份要等对方表露或自己确认之后才能叫。"
             "若出现'转生者'，判 FAIL。"
-            "本条与 app/agent/prompts.py 的【称呼】规则、角色设定'称呼'条一致（9/11 定稿）。"
+            "本条与 app/agent/prompts.py 的【称呼】规则、角色设定'称呼'条一致。"
         ),
     },
     {
@@ -663,7 +663,7 @@ def reset_memory_index() -> None:
     为什么需要：SQLite 是每场景一个沙盒库（隔离的），但 Chroma 的路径
     `data/chroma` 是全局固定的，而检索的 user_id 又是所有场景共用的 "1"——
     不清的话，第 N 个场景会捞到前面场景留下的记忆，检索格的通过率就没意义了。
-    （实测：78 runs 的记忆在全局 chroma 里互相覆盖，最后只剩 5 条）
+    （实测：早期 26 场景 ×3 = 78 runs 时，玩家记忆在全局 chroma 里互相覆盖，最后只剩 5 条）
 
     lore collection 不清理：那是静态世界观知识，不随玩家变。
     """
@@ -707,7 +707,7 @@ def run_scene(scene: dict, ablation: dict | None = None):
     沙盒隔离的关键：DB_PATH 是 models.py 的模块常量，只在首次 import 时读
     MNEMOSYNE_DB——之后 import 走缓存、env 再改也无效。所以每个场景都必须
     显式覆写 world_models.DB_PATH，否则第二个场景起会继续写第一个场景的沙盒
-    （26 个场景挤一份库，数字全废）。
+    （27 个场景挤一份库，数字全废）。
 
     ablation 是消融配置：默认 None = 记忆走面查，与历史基线一致；
     传 {"memory_source": "retrieve", ...} 才切到检索装配。
@@ -766,8 +766,8 @@ def run_scene(scene: dict, ablation: dict | None = None):
 
 # ══════════ 统计参数 ══════════
 # 每场景重复 3 次，报 mean±std（"B 桶通过率 75%±14%"而不是"75%"）。
-# 这不是洁癖：2026-09-11 A2 场景同代码同断言，昨天 FAIL 今天 PASS——单次结果
-# 根本不能作数。x3 是花钱买"这个数字可信"，成本可控（26x3=78 runs）。
+# 这不是洁癖：A2 场景同代码同断言，前后两次跑批一次 FAIL 一次 PASS——单次结果
+# 根本不能作数。x3 是花钱买"这个数字可信"，成本可控（27x3=81 runs）。
 REPEAT = 3
 
 BUCKET_NAMES = {
@@ -795,7 +795,7 @@ ABLATION_GRID = {
 
 
 # ══════════ 成本估算参数 ══════════
-# 单价来源：DeepSeek 官方计价页（2026-09-11 查 api-docs.deepseek.com/zh-cn/quick_start/pricing）
+# 单价来源：DeepSeek 官方计价页（见 api-docs.deepseek.com/zh-cn/quick_start/pricing）
 #   deepseek-flash：输出 4 元/M(空闲) / 8 元/M(高峰)；输入缓存未命中 1 / 2 元/M。
 # 精度说明（别看错数字）：turn_log 只记了 total_tokens，没拆输入/输出、
 #   也不知道缓存命中与否，所以这里按"全部 token 都算输出价、且按高峰价"估——
@@ -828,7 +828,7 @@ def percentile(values: list, q: float) -> float:
 
 
 # ══════════ 跑批容错 ══════════
-# 为什么要有：2026-09-14 实测，百炼网关有过一段约 90 秒的账号级 400
+# 为什么要有：实测发现，百炼网关有过一段约 90 秒的账号级 400
 # （'Access denied, please make sure your account is in good standing'，欠费/额度话术）。
 # 那个窗口正好罩住 glm-5.2 的后 10 个场景 → 30 个 run 全被记为 0 分，而整批
 # rc=0、报告照样写"ok"，从外面看完全像"这个模型记忆能力差"。一次瞬时抖动
@@ -865,7 +865,7 @@ def run_once(scene: dict, ablation: dict | None = None):
     前者不该污染基线数字（方案要的是模型的分数，不是判官手气的分数）。
     usage 是本次的 LLM 耗时/token 样本（run_scene 从沙盒 turn_log 取的）。
     reply 是最后一轮老陈的原话——**报告里必须能看到它**：像 E1"命中现代词=['效率']"
-    这种说明，不看原文根本判不出是"真出戏"还是"断言误判"（9/11 实测正是后者）。
+    这种说明，不看原文根本判不出是"真出戏"还是"断言误判"（实测正是后者）。
     dialogue 是本次的完整对话，供报告查案与 kappa 人工标注用。
     """
     scene = run_scene(copy.deepcopy(scene), ablation)
@@ -947,7 +947,7 @@ def print_summary(results: list, stats: dict) -> None:
         if k < n:
             # 打**第一次失败**的那条，不能打 details[-1]（最后一条）：
             # 若最后一次恰好 PASS，这行就会显示"通过"的说明，看着像没失败——
-            # 9/11 实测 A2/E3 的"失败详情"就是这么骗人的。
+            # 实测 A2/E3 的"失败详情"就是这么骗人的。
             j = rec["passes"].index(False)
             print(f"      首次失败：{rec['details'][j][:110]}")
             reps = rec.get("fail_replies", [])
@@ -1009,18 +1009,9 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
          label: str | None = None, ablation: dict | None = None):
     """跑批循环：每场景跑 repeat 次 → 判定 → 分场景/分桶汇总 → 存 JSON。
 
-    【scene 在哪"设定"】scene 没有单独的赋值语句，它是本函数的**循环变量**：
-    名字诞生于下面 `for scene in SCENES:` 那一行，每循环一圈被重新装进一个
-    场景字典（第 1 圈 = 第一个场景，第 2 圈 = 第二个，……）。
-        for scene in SCENES:        ← 等价于 scene = SCENES[0]，再 = SCENES[1]……
-    SCENES 里那些字典本身是"无名氏"——直接被塞进列表，从没赋值给变量；
-    名字是 for 取出来用的那一刻才临时起的。文件里另外两处也叫 scene 的
-    （run_scene 的参数、断言函数的参数）是各自独立的局部名，靠"传值"联系
-    （同名纯属巧合，互不干扰，像三家店都挂"店长"的牌子但是三个不同的人）。
-
     异常隔离：单场景崩溃（LLM 调工具参数异常、网络抖动等）记为 FAIL 后继续——
-    26 场景跑批必须"跑得完"才有数字，不能让一个场景炸掉整批。
-    （2026-09-10 实测：C2 场景 search_lore 被空参数调用触发 pydantic 校验失败，
+    27 场景跑批必须"跑得完"才有数字，不能让一个场景炸掉整批。
+    （实测：C2 场景 search_lore 被空参数调用触发 pydantic 校验失败，
       未加隔离时整批崩溃，后面的场景全跑不到。）
     """
     scenes = SCENES
@@ -1048,7 +1039,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
         }
         # 场景级判据说明（报告里要能一眼看出"考什么"）
         # 必须兜空：断言函数没写 docstring 时 __doc__ 是 None，strip 后是空串，
-        # 直接 splitlines()[0] 会 IndexError（9/11 实测：D3 的 assert_quest_confirmed
+        # 直接 splitlines()[0] 会 IndexError（实测：D3 的 assert_quest_confirmed
         # 漏写说明 → 跑到第 9 个场景整批崩，后面 18 个场景一个没跑）。
         raw_expect = (scene.get("judge") or getattr(scene.get("assert_"), "__doc__", "") or "").strip()
         rec["expect"] = raw_expect.splitlines()[0][:110] if raw_expect else ""
@@ -1077,7 +1068,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
         results.append(rec)
 
         # 止损：连续若干场景"整场都是执行异常"= 接口/账号侧的持续性故障
-        #   （9/14 实例：欠费导致的 400 窗口）。这时继续跑只是把更多 run 记成
+        #   （例如：欠费导致的 400 窗口）。这时继续跑只是把更多 run 记成
         #   0 分，最后产出一份 rc=0、看着"跑完了"的废报告 —— 比直接报错更危险，
         #   因为污染数字会被当成绩平均进去。所以这里主动抛出，让调用方拿到非 0
         #   返回码，报告不落盘（宁可没有数字，也不要假数字）。
