@@ -1,8 +1,8 @@
-"""D1 阶段 2：连通性测试 —— ping 智谱 GLM 和 DeepSeek。
+"""连通性测试 —— ping 智谱 GLM 和 DeepSeek。
 
 两家都走 OpenAI 兼容接口，只需要三样东西：
   base_url  接口地址
-  api_key   你的密钥（放在项目根目录的 .env 文件里，不进 git）
+  api_key   密钥（放在项目根目录的 .env 文件里，不进 git）
   model     模型名
 
 运行方式（项目根目录下）：

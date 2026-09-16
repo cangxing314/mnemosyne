@@ -100,10 +100,10 @@ def create_player(name: str) -> int:
 
 
 # ══════════ 三个写操作（写工具的落点）══════════
-# 这三个函数是红线 1 的代码本体：Agent 通过它们真正改变世界状态。
+# 这三个函数是写工具的代码本体：Agent 通过它们真正改变世界状态。
 #   为什么返回 dict：给 LLM 读的结果要干净（和 get_world_state 同款理由）
 def transfer_item(player_id:int,item_key:str,direction:str)->dict:
-    """物品在 NPC 和玩家之间流转（红线 1 写工具之一）。
+    """物品在 NPC 和玩家之间流转（写工具之一）。
 
     direction 两值约定：give=NPC给玩家（holder=f"player:{id}"），
     take=玩家给NPC（holder="npc"）。返回 dict 不给对象——给 LLM 读的结果要干净。
@@ -124,10 +124,10 @@ def transfer_item(player_id:int,item_key:str,direction:str)->dict:
         return {"ok": True, "item_key": item.item_key,
                 "item_name": item.item_name, "holder": item.holder}
 def update_quest(clue:str)->dict:
-    """推进找阿福的任务阶段（红线 1 写工具之二）。
+    """推进找阿福的任务阶段（写工具之二）。
 
     stage 上限 2：0→1→2 由玩家线索推进；stage 3（正式委托给铜牌）是 NPC 的
-    主动行为，不由线索触发——角色设定 v3.1 的规则变成代码边界。
+    主动行为，不由线索触发（何时正式委托由 NPC 自己决定）。
     clues 用赋值式追加（JSON 列就地 append 不被 SQLAlchemy 追踪）。
 
     线索一律入账，与 stage 是否到顶无关：clues 是"玩家给过哪些
@@ -150,10 +150,10 @@ def update_quest(clue:str)->dict:
         return {"ok": True, "stage": quest.stage, "title": quest.title, "clues": quest.clues}
 
 def update_relationship(player_id: int, delta: int, reason: str) -> dict:
-    """主动表态，调整信任值（红线 1 写工具之三）。
+    """主动表态，调整信任值（写工具之三）。
     trust 加 delta 后钳制在 [-10, 10]。玩家可能没有态度记录
     （None）——懒创建：新建一行 trust=0 再调整（default=0 只兜字段值，兜不了
-    "没有行"）。reason 供 D6 可观测使用（记录"为什么信任变了"），暂不落库。
+    "没有行"）。reason 供可观测用（记录"为什么信任变了"），暂不落库。
     """
     with Session(get_engine()) as session:
         rel=session.execute(

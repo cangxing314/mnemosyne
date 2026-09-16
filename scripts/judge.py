@@ -29,7 +29,7 @@ _client = OpenAI(
     max_retries=0,      # 重试交给下面 for attempt 循环（那里有重试计数与错误记录）
 )
 
-# 裁判的元信息（报告里要写清"谁评的"，也是 D11 换裁判做 kappa 的接口）
+# 裁判的元信息（报告里要写清"谁评的"，也是换裁判做 kappa 的接口）
 JUDGE_META = {"vendor": "通义 DashScope", "model": JUDGE_MODEL, "temperature": 0}
 
 PROMPT_TEMPLATE = """你是严格的评测裁判。只判断下面这条判据是否成立，不要发散、不要补充判据。

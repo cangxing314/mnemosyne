@@ -4,9 +4,9 @@
 评测跑批（沙盒 DB）时传临时库的 session，同一套函数两处可用。
 
 函数与下游模块的关系：
-  add_memory   —— D6 reflect 节点每轮对话结束写入
-  find_active  —— D3d 消解逻辑查"同 key 有没有旧记忆"（点查）
-  list_active  —— D5 perceive 节点装配上下文（面查，捞全部生效记忆）
+  add_memory   —— reflect 节点每轮对话结束写入
+  find_active  —— 消解逻辑查"同 key 有没有旧记忆"（点查）
+  list_active  —— perceive 节点装配上下文（面查，捞全部生效记忆）
 """
 
 from sqlalchemy import select
@@ -51,7 +51,7 @@ def add_memory(
 def find_active(session: Session, *, user_id: str, key: str) -> Memory | None:
     """查某玩家某 key 的当前生效记忆（没有则 None）。
 
-    服务 D3d 消解：新记忆写入前，用它判断"同主题是否有旧版需要沉底"。
+    服务消解：新记忆写入前，用它判断"同主题是否有旧版需要沉底"。
     """
     return session.execute(
         select(Memory).where(
@@ -65,7 +65,7 @@ def find_active(session: Session, *, user_id: str, key: str) -> Memory | None:
 def list_active(session: Session, user_id: str) -> list[Memory]:
     """查某玩家的全部生效记忆。
 
-    服务 D5 perceive：每轮装配 prompt 时，把该玩家的记忆全部捞出。
+    服务 perceive：每轮装配 prompt 时，把该玩家的记忆全部捞出。
     """
     return session.execute(
         select(Memory).where(

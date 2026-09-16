@@ -23,7 +23,7 @@ def seed(session: Session) -> None:
     session.execute(delete(Quest))
     session.execute(delete(Player))  # 父：最后删
 
-    # 1. 演示玩家（占位名，角色定案后换）
+    # 1. 演示玩家（占位名）
     player = Player(name="旅行者")
     session.add(player)
     session.flush()  # 立刻执行 INSERT，让 player.id 拿到自增值
@@ -31,9 +31,9 @@ def seed(session: Session) -> None:
     # 2. 初始态度：全 0（既无好感也无恶感）
     session.add(Relationship(player_id=player.id, trust=0, affection=0))
 
-    # 3. 初始物品：10 件全在 NPC 手里（对齐角色设定-老陈.md 第六节物品清单）
+    # 3. 初始物品：10 件全在 NPC 手里
     #    前 3 件是早期占位物品，key/name 保持不变（评测断言 C1 已依赖 iron_dagger）；
-    #    apprentice_pendant 是 D6 的断言标的：stage 2 后由 NPC 主动转给玩家。
+    #    apprentice_pendant 是断言标的：stage 2 后由 NPC 主动转给玩家。
     session.add_all(
         [
             InventoryItem(item_key="iron_dagger", item_name="铁匕首", holder="npc"),
@@ -49,7 +49,7 @@ def seed(session: Session) -> None:
         ]
     )
 
-    # 4. 目标任务：stage=0（无线索）—— 找阿福（角色设定 v2）
+    # 4. 目标任务：stage=0（无线索）—— 找阿福
     session.add(
         Quest(quest_key="find_apprentice", title="寻找阿福", stage=0, clues=[])
     )

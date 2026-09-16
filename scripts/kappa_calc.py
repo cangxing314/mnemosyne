@@ -122,7 +122,7 @@ def main():
     st = cohen_kappa(pairs)
 
     L = []
-    L.append("# D11 · kappa 人工校准结果")
+    L.append("# kappa 人工校准结果")
     L.append("")
     L.append(f"- 已标样本：**{st['n']} 条**"
              + (f"（另有 {len(missing)} 条未标）" if missing else ""))

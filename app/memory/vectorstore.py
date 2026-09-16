@@ -10,7 +10,7 @@ lore 存一处：纯文本无表，直接存 Chroma 的 documents 字段，检�
 两个 collection 分开 = 信息架构设计：来源不同（世界观 vs 玩家）、
 生命周期不同（lore 不变 vs 记忆要沉底）、检索范围不同（问世界查 lore，问玩家查记忆）。
 
-命名约定（2026-09-06 定稿）：保持你自己第一次写的命名，不再来回改。
+命名约定：同一概念的命名一旦定下就不再改动，避免两套名字混用。
 """
 
 import os
@@ -133,7 +133,7 @@ def index_lore() -> None:
 def search_lore(user_text: str, k: int = 3) -> list[dict]:
     """按语义找最相关的 k 条 lore，返回 [{"category":..., "text":...}]。
 
-    category 的用途：传闻类要按 taboo#4 加"听人说"前缀——检索结果带分类，
+    category 的用途：传闻类要加"听人说"前缀——检索结果带分类，
     LLM 才能知道哪条是传闻。
     """
     col = get_lore_collection()

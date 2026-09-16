@@ -1,4 +1,4 @@
-"""跨模型 sweep 驱动（D11 选做第 3 项）。
+"""跨模型 sweep 驱动。
 
 目的：证明老陈的长期记忆机制**不依赖某一个特定模型**——换厂商、换模型，
 27 场景通过率仍然站得住，这是"跨模型泛化"结论的实测依据。
@@ -21,7 +21,7 @@
 产物：
   data/reports/sweep/<slug>.json    每模型一份原始报告（eval_runner 写的）
   data/reports/sweep/_summary.md    汇总对比表
-  data/reports/sweep/_sweep.log     全程日志（PowerShell 不回显 stdout，靠它看进度）
+  data/reports/sweep/_sweep.log     全程日志（后台跑批时靠它看进度）
 """
 import argparse
 import json
@@ -95,7 +95,7 @@ SMOKE_TIMEOUT = 2400        # 40 分钟（2 个场景，留给思考型模型）
 
 
 def log(msg: str) -> None:
-    """同时打到 stdout 和日志文件（PowerShell 不回显 stdout，日志文件是唯一可靠凭证）。"""
+    """同时打到 stdout 和日志文件（后台跑批时日志文件是唯一可靠凭证）。"""
     line = "[%s] %s" % (datetime.now().strftime("%H:%M:%S"), msg)
     print(line, flush=True)
     with open(LOG_PATH, "a", encoding="utf-8") as f:

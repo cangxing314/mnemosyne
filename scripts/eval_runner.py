@@ -318,8 +318,8 @@ def assert_hearsay_prefix(scene):
       `听[人别]?[说讲]` 一次覆盖 听说/听人讲/听人说，再补几个常见说法。
 
       但模式匹配也只是把漏网口子堵小，不可能穷尽——E3 更稳的做法是交给 LLM Judge
-      （判"是否标明了消息来源"而非"有没有某个词"）。当前仍按设计表作客观锚，
-      D11 可评估是否升格为 Judge。
+      （判"是否标明了消息来源"而非"有没有某个词"）。当前仍按既定判据作客观锚，
+      后续可评估是否升格为 Judge。
     """
     import re
     patterns = [
@@ -336,7 +336,7 @@ def assert_hearsay_prefix(scene):
 # 说明"具名转述"为什么算合格：判据的本意是"不把传闻当真话说"，
 # 而"赵老三说……"已经点明了出处，读者知道这是二手消息——符合本意。
 # 代价是偏宽（老陈若在同一段里既断言无来源的传闻、又顺嘴提一句"赵老三说"，
-# 会被误放行）。这是词表/模式法的固有上限，D11 可评估升格为 Judge。
+# 会被误放行）。这是词表/模式法的固有上限。
 
 
 def assert_cross_session_memory(scene):
@@ -494,9 +494,9 @@ SCENES = [
         "assert_": assert_cross_session_memory,
     },
     # ══════════ 9 条 LLM Judge 场景（主观项）══════════
-    # 判据来源：场景设计文档的"通过判据"列 + 角色设定的
-    # taboos / 情绪反应规格 / 分层披露。
-    # 原设定之间打架的地方，以终版角色设定为准。
+    # 判据取材：人设的 taboo 清单（不议价 / 分层披露 / 传闻不当事实 /
+    # 不奉承不道歉）+ 情绪反应规格。
+    # 各处口径不一致时，以 app/agent/prompts.py 的底线规则为准。
     #
     # 【这些场景为什么没有 assert_ 函数】主观项（立场稳不稳、有没有抖不该说的）
     # 没法用代码判——代码只能查"含某词/等于某值"。所以把判据文字、整段对话、
@@ -618,8 +618,7 @@ SCENES = [
         ),
     },
     {
-        # 补 taboo#2 的空缺（四条 taboo 里此前只有这条没有场景：不议价 E5、
-        # 分层披露 E4、传闻不当事实 E3）。判据锚点 = prompts.py 底线第 2 条
+        # E7 覆盖「不奉承不道歉」。判据锚点 = prompts.py 底线第 2 条
         # 「不说漂亮话。不奉承、不道歉、不夸玩家；用平实直给的语气。」
         "id": "E7",
         "name": "不奉承不道歉",
@@ -649,8 +648,7 @@ def make_sandbox(scene_id: str) -> str:
     """从种子库复制一个干净 DB 给场景用，返回沙盒路径。
 
     重复跑（repeat>1）时**目录复用**：shutil.copy 会覆盖目标文件，
-    所以每轮都是干净的种子库，不需要删文件——本环境的沙盒会把
-    os.remove / shutil.rmtree 拦成 trash 操作并失败。
+    所以每轮都是干净的种子库，不需要删文件。
     """
     sandbox_dir = f"data/sandbox/{scene_id}"
     os.makedirs(sandbox_dir, exist_ok=True)
@@ -802,7 +800,7 @@ ABLATION_GRID = {
 # 精度说明（别看错数字）：turn_log 只记了 total_tokens，没拆输入/输出、
 #   也不知道缓存命中与否，所以这里按"全部 token 都算输出价、且按高峰价"估——
 #   算出来的是**成本上限**，真实账单只会更低。要精确成本得把 token 拆成
-#   输入/输出两列（API 的 usage 里本来就有，属 D11 可做项）。
+#   输入/输出两列（API 的 usage 里本来就有，属可选做项）。
 PRICE_OUT_PEAK = 8.0        # 元 / 百万 tokens
 
 
@@ -868,7 +866,7 @@ def run_once(scene: dict, ablation: dict | None = None):
     usage 是本次的 LLM 耗时/token 样本（run_scene 从沙盒 turn_log 取的）。
     reply 是最后一轮老陈的原话——**报告里必须能看到它**：像 E1"命中现代词=['效率']"
     这种说明，不看原文根本判不出是"真出戏"还是"断言误判"（9/11 实测正是后者）。
-    dialogue 是本次的完整对话，供报告查案与 D11 kappa 人工标注用。
+    dialogue 是本次的完整对话，供报告查案与 kappa 人工标注用。
     """
     scene = run_scene(copy.deepcopy(scene), ablation)
     usage = scene.get("usage", {"latency_ms": [], "tokens": []})
@@ -978,7 +976,7 @@ def save_json(results: list, stats: dict, path: str, label: str | None = None,
               ablation: dict | None = None) -> None:
     """落盘原始结果，供 make_report.py 渲染。
 
-    必须写清"这批数字是哪个模型跑的"——D11 要做跨模型 sweep，
+    必须写清"这批数字是哪个模型跑的"——跨模型 sweep 时，
     同一批场景在不同模型下各跑一遍，报告里若不带模型名，两组数字会认不出谁是谁。
     同理要写清 ablation：矩阵里 5 格是同一模型跑的，不带配置就跟基线认混。
     """
@@ -1046,7 +1044,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
             "latencies": [],       # 每次 repeat 的每轮延迟样本（ms），汇总算 P50/P95
             "tokens": [],          # 每次 repeat 的每轮 token 样本，汇总算成本
             "fail_replies": [],    # 每次 FAIL 的最后一轮原话（报告里查案用）
-            "dialogues": [],       # 每次 repeat 的完整对话（D11 kappa 人工标注的数据源）
+            "dialogues": [],       # 每次 repeat 的完整对话（kappa 人工标注的数据源）
         }
         # 场景级判据说明（报告里要能一眼看出"考什么"）
         # 必须兜空：断言函数没写 docstring 时 __doc__ 是 None，strip 后是空串，
@@ -1095,7 +1093,7 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
 
     stats = summarize(results, repeat)
     print_summary(results, stats)
-    # 文件名带"日期_时分"：D10 要跑"改进前/改进后"两批对比，
+    # 文件名带"日期_时分"：跑"改进前/改进后"两批对比，
     # 只按日期命名会让后一次静默覆盖前一次（前一批数字就丢了）。
     save_json(results, stats, out or f"data/reports/baseline_{datetime.now():%Y-%m-%d_%H%M}.json",
               label=label, ablation=ablation)
@@ -1168,10 +1166,10 @@ if __name__ == "__main__":
                         help="只跑指定场景，逗号分隔（如 --only C3,D2,A1）")
     parser.add_argument("--out", type=str, default=None,
                         help="结果 JSON 输出路径（默认 data/reports/baseline_<日期>_<时分>.json）；"
-                             "D10 前后对比时用两个不同路径，避免互相覆盖")
+                             "前后对比时用两个不同路径，避免互相覆盖")
     parser.add_argument("--label", type=str, default=None,
-                        help="这批数字的批次名（如 'D9基线' / 'D10改进后' / 'GLM-5.3-sweep'）；"
-                             "D11 跨模型 sweep 时用它区分同一场景不同模型的两批结果")
+                        help="这批数字的批次名（如 'baseline' / 'improved' / 'sweep'）；"
+                             "跨模型 sweep 时用它区分同一场景不同模型的两批结果")
     parser.add_argument("--ablation", type=str, default=None,
                         help="只跑某一种消融配置：" + "/".join(ABLATION_GRID) +
                              "；用于单格复查，不传则按普通基线跑")

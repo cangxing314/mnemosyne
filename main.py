@@ -14,7 +14,7 @@ from app.world.state import get_or_create_player
 
 def main() -> None:
     # 开场不强制要名字——名字该在对话里自然出现（"我叫lxy"），
-    # D6 的 reflect 会把它写进长期记忆。DB 里的 name 只是技术标识，
+    # reflect 会把它写进长期记忆。DB 里的 name 只是技术标识，
     # 固定"旅行者"保证每次启动都是同一个玩家记录（跨会话连续性）。
     player_id = get_or_create_player("旅行者")
 

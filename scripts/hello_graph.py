@@ -1,6 +1,6 @@
-"""D1 阶段 3：LangGraph hello-world —— 两个节点 + SqliteSaver checkpoint。
+"""LangGraph hello-world —— 两个节点 + SqliteSaver checkpoint。
 
-要学的 5 个概念全在这个文件里：
+五个核心概念：
   ① State        状态：一个 TypedDict，整个图共享的数据
   ② Node         节点：一个普通 Python 函数，读 state、返回要更新的字段
   ③ Edge         边：决定节点执行顺序

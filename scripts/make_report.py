@@ -1,13 +1,13 @@
 """基线报告生成器 —— 把跑批器的 JSON 结果渲染成人读的 Markdown。
 
-单独一个脚本是为了**可复现**：D10 要做"改进前后对比"，必须能从两份 JSON 机械地
+单独一个脚本是为了**可复现**：要做"改进前后对比"，必须能从两份 JSON 机械地
 生成两份可比的报告；手写一份会随代码变化而失真。
 
 跑法（项目根目录）：
   .venv\\Scripts\\python.exe scripts/make_report.py                      ← 取 data/reports 里最新的 JSON
   .venv\\Scripts\\python.exe scripts/make_report.py data/reports/x.json -o data/reports/report.md
   .venv\\Scripts\\python.exe scripts/make_report.py 新.json --compare 旧.json -o data/reports/对比.md
-产物默认写到跟 JSON 同名的 .md。`--compare` 追加「前后对比」章节（D10 / D11 用）。
+产物默认写到跟 JSON 同名的 .md。`--compare` 追加「前后对比」章节（前后对比用）。
 """
 import argparse
 import json
@@ -43,7 +43,7 @@ def scene_index(payload: dict) -> dict:
 def compare_section(cur: dict, base: dict) -> list:
     """「前后对比」章节：把两份跑批 JSON 摆在一起比。
 
-    D10 改进前后、D11 跨模型 sweep 都用这段——同一套逻辑出可复现的数字，不手抄。
+    改进前后对比、跨模型 sweep 都用这段——同一套逻辑出可复现的数字，不手抄。
     先做可比性自检（模型/判官/重复次数），不一致就显式警告：
     数字能不能比是事实问题，不能让读者自己想。
     """
@@ -234,7 +234,7 @@ def main():
                              "值应从沙盒 turn_log 取证，别凭印象填）")
     parser.add_argument("--compare", default=None,
                         help="另一批 baseline_*.json 的路径；给出则在报告末尾追加「前后对比」"
-                             "章节（D10 改进前后 / D11 跨模型 sweep 都用它）")
+                             "章节（改进前后 / 跨模型 sweep 都用它）")
     args = parser.parse_args()
 
     src = Path(args.json_path) if args.json_path else latest_json()

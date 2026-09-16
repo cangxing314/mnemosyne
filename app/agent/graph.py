@@ -43,11 +43,11 @@ from app.world.state import get_world_state, update_relationship
 load_dotenv(override=True)
 
 # 开发大脑：DeepSeek。
-# 抽成常量：原先三处各写一遍，D11 sweep 换模型时漏改一处就会出现"半个模型混跑"的假数字。
+# 抽成常量：原先三处各写一遍，sweep 换模型时漏改一处就会出现"半个模型混跑"的假数字。
 # 用官方名而非旧别名 "deepseek-chat"——9/11 实测 resp.model 返回 deepseek-flash，
 # 官方页也只列 deepseek-flash / deepseek-v4-pro，别名随时可能下线。
 #
-# D11 起三个都可以用环境变量覆盖（跨模型 sweep 用）；**不设环境变量时默认值与原来完全一致**，
+# 三个都可以用环境变量覆盖（跨模型 sweep 用）；**不设环境变量时默认值与原来完全一致**，
 # 所以正常跑评测/起服务的行为一个字节都没变。
 #   MNEMOSYNE_MODEL     模型 id        默认 deepseek-flash
 #   MNEMOSYNE_BASE_URL  接口地址       默认 https://api.deepseek.com
@@ -72,7 +72,7 @@ client = OpenAI(base_url=MODEL_BASE_URL, api_key=MODEL_API_KEY,
 # ══════════ 摘要层参数（有损压缩）══════════
 # 滚雪球：每 SUMMARY_EVERY_TURNS 轮，把"旧摘要 + 最近这段对话"交给 LLM
 # 合并重压成一段 ≤200 字的新摘要，用同一个 key 覆盖旧版（旧的自动沉底）。
-# 阈值 5 沿用设计稿。评测场景最长 3 轮 → 现有 300 runs 矩阵踩不到这个门槛，
+# 阈值 5 沿用既定值。评测场景最长 3 轮 → 现有 300 runs 矩阵踩不到这个门槛，
 # 数字不受影响；真实会话（CLI 的 turn_count / 网页的 history）会一直涨，触发成立。
 SUMMARY_EVERY_TURNS = 5
 SUMMARY_KEY = "summary"          # 固定 key：滚雪球靠"同 key 覆盖"实现
@@ -462,7 +462,7 @@ def reflect(state: GraphState) -> dict:
         _maybe_summarize(state.get("round_no", 0), str(state["player_id"]),
                          summary_input, acc)
 
-    # 规则引擎：玩家的行为 → 信任值自动调整（红线 2 闭环）。
+    # 规则引擎：玩家的行为 → 信任值自动调整。
     # 写死的规则表保证确定性——评测断言"说线索 trust 必 +2"可精确复现。
     delta, reason = judge_relationship_change(state["user_message"])
     if delta != 0:

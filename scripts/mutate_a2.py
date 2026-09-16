@@ -24,8 +24,7 @@ SANDBOX = "data/sandbox/_a2_mutation"
 def build_db(case_id, active_content, sunk_content):
     """造一个库：residence 两条——一条生效、一条沉底（sunk 为 None 则只留生效条）。
 
-    每个用例用**独立文件名**，不删旧文件——本环境的沙盒会把
-    os.remove/shutil.rmtree 拦成 trash 操作并失败。
+    每个用例用**独立文件名**，不删旧文件（重跑直接覆盖同名文件）。
     """
     Path(SANDBOX).mkdir(parents=True, exist_ok=True)
     db = f"{SANDBOX}/{case_id}.db"
