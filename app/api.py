@@ -11,31 +11,28 @@ from app.world.models import TurnLog, get_engine
 from sqlalchemy.orm import Session
 from fastapi.responses import StreamingResponse
 
-# 钥匙 → {"history": [...], "player_id": N}，
-# 新客人配全新玩家号——记忆/态度/日志全隔离，换人真换人）
+# session_id -> {"history": [...], "player_id": N}。只在进程内存里，重启即清空。
 sessions: dict[str, dict] = {}
 
 
 def _new_visitor_name() -> str:
     """给每个浏览器会话起一个不重名的访客名。
 
-    不能再用"访客{第几个会话}"：那个编号来自进程内存 sessions，服务一重启
-    就归零，下一个会话又变"访客1"，正好撞上数据库里的旧同名玩家，于是
-    /history 把别人的旧对话全拉了出来（9/14 截图时踩到）。改随机后缀，
-    名字全局唯一，重启也不会撞。
+    不能用"访客 + 会话序号"：序号存在内存里，服务一重启就归零，新会话又叫
+    "访客1"、撞上库里同名旧玩家，/history 会把别人的对话拉出来。
     """
     return f"访客-{uuid4().hex[:8]}"
 
 
 app = FastAPI(title="老陈铁匠铺")
-# 挂静态目录：立绘等图片放 static/img/，前端 /img/xxx.png 就能访问到
+# 立绘等静态图片，前端按 /img/xxx.png 访问
 app.mount("/img", StaticFiles(directory="static/img"), name="img")
-graph = build_graph()               # POST /chat 用（带 checkpoint 存档）
-graph_stream = build_graph(use_checkpoint=False)   # SSE 流式用（SqliteSaver 不支持异步）
+graph = build_graph()               # POST /chat 用，带 checkpoint
+graph_stream = build_graph(use_checkpoint=False)   # SSE 流式，SqliteSaver 不支持异步
 
 class ChatRequest(BaseModel):
     message: str
-    session_id: str = "default"  # 前端带钥匙来，默认用 "default"
+    session_id: str = "default"  # 前端传的会话 id
 
 @app.post("/chat")
 def chat(req: ChatRequest):
@@ -43,19 +40,19 @@ def chat(req: ChatRequest):
     if s is None:
         s = sessions[req.session_id] = {
             "history": [],
-            "player_id": create_player(_new_visitor_name()),   # 每个会话一个全新玩家
+            "player_id": create_player(_new_visitor_name()),
         }
     result = graph.invoke({
         "player_id": s["player_id"],
         "user_message": req.message,
         "turn": 0,
-        "round_no": len(s["history"]) // 2,             # history 一问一答两条，除以 2 = 已完成轮数
+        "round_no": len(s["history"]) // 2,             # 一问一答两条，除以 2
         "ablation": {},
-        "used_tools": [],                                     # 同 turn：checkpoint 会存着上轮的，每轮开工清空
-        "history": "\n".join(s["history"][-8:]),               # 和 CLI 同款：最近 8 条
+        "used_tools": [],                                     # 同 turn：checkpoint 存着上轮的，每轮清空
+        "history": "\n".join(s["history"][-8:]),               # 和 CLI 同款，最近 8 条
     }, config={"configurable": {"thread_id": req.session_id}})
     reply = result.get("npc_reply", "")
-    s["history"].append(f"玩家：{req.message}")                 # 这轮聊完，记进历史
+    s["history"].append(f"玩家：{req.message}")                 # 聊完记进历史
     s["history"].append(f"老陈：{reply}")
     return {"reply": reply}
 
@@ -65,8 +62,8 @@ def history(session_id: str = "default"):
     if s is None:
         return []
     with Session(get_engine()) as session:
-        # 按 id 排，不按 turn 排：turn 是"会话内部第几轮"，每个会话都从 0 开始，
-        # 一个玩家有多段会话时同号会重复，按它排会互相穿插。id 是入库顺序 = 时间序。
+        # 按 id 排不按 turn 排：turn 是会话内部的轮次，每个会话都从 0 开始，
+        # 同一玩家有多段会话时号会重复，排序会互相穿插。id 是入库顺序。
         logs=session.query(TurnLog).filter(
             TurnLog.player_id == s["player_id"]
         ).order_by(TurnLog.id).all()
@@ -82,7 +79,7 @@ async def chat_stream(req: ChatRequest):
     if s is None:
         s = sessions[req.session_id] = {
             "history": [],
-            "player_id": create_player(_new_visitor_name()),   # 每个会话一个全新玩家
+            "player_id": create_player(_new_visitor_name()),
         }
     async def generator ():
         parts = []

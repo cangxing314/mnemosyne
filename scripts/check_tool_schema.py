@@ -1,7 +1,6 @@
 """工具 schema 回归探针：确认下发给 LLM 的参数名没丢。
 
 跑法：PYTHONPATH=. .venv/Scripts/python.exe scripts/check_tool_schema.py
-判定：6 个工具的 properties / required 应与工具签名一致；无参数工具留空 object。
 """
 from app.agent.graph import langchain_to_openai
 from app.agent.tools import make_tools
@@ -19,7 +18,7 @@ def main():
         if t.args and not props:
             ok = False
             print(f"  ^^ 异常：该工具有参数 {list(t.args)}，但下发 schema 是空的")
-    print("\n结果：" + ("PASS —— 参数名已正常下发" if ok else "FAIL —— 仍有工具参数丢失"))
+    print("\n结果：" + ("PASS：参数名已正常下发" if ok else "FAIL：仍有工具参数丢失"))
     return 0 if ok else 1
 
 

@@ -1,16 +1,10 @@
 """向量检索（memories + lore 两个 collection）。
 
-记忆存两处：
-  ① SQLite（memories 表）—— 存元数据（内容、key、版本……）
-  ② Chroma（向量库）    —— 存向量（语义指纹），检索用
-写入时两步走：add_memory 进 SQLite → index_memory 进 Chroma。
-检索时：query 转向量 → Chroma 找语义相近的 → 按 id 回 SQLite 拿全文。
+记忆两处存：memories 表存元数据、Chroma 存向量；写入两步，检索时按 id 回
+SQLite 取全文。lore 没有表，原文直接存在 Chroma 的 documents 里。
 
-lore 存一处：纯文本无表，直接存 Chroma 的 documents 字段，检索直接拿原文。
-两个 collection 分开 = 信息架构设计：来源不同（世界观 vs 玩家）、
-生命周期不同（lore 不变 vs 记忆要沉底）、检索范围不同（问世界查 lore，问玩家查记忆）。
-
-命名约定：同一概念的命名一旦定下就不再改动，避免两套名字混用。
+两个 collection 分开：来源不同（世界观 vs 玩家）、lore 不变而记忆要沉底、
+检索范围不同（问世界查 lore，问玩家查记忆）。命名一律沿用，不改第二套。
 """
 
 import os
@@ -25,7 +19,7 @@ from app.memory.models import Memory
 from app.persona.lore import LORE
 from app.world.models import get_engine
 
-# override=True：以项目根目录的 .env 为准，防系统残留旧环境变量（同 graph.py 踩坑记录）
+# override=True：以项目根目录的 .env 为准，防系统残留的旧环境变量
 load_dotenv(override=True)
 
 
@@ -49,9 +43,9 @@ def get_collection():
 
 
 def index_memory(mem: Memory) -> None:
-    """记忆对象 → 向量 + 元数据，写进 Chroma（让它能被语义检索到）。
+    """记忆对象 → 向量 + 元数据，写进 Chroma，供语义检索。
 
-    只存向量不存原文：记忆全文在 SQLite，检索后按 id 回表取。
+    只存向量不存原文：全文在 SQLite，检索后按 id 回表取。
     """
     col = get_collection()
     col.add(
@@ -63,22 +57,22 @@ def index_memory(mem: Memory) -> None:
 
 def retrieve(query: str, user_id: str, k: int = 5,
              time_decay: bool = True, importance: bool = True) -> list[Memory]:
-    """按语义找该玩家最相关的 k 条记忆（相似度 × 时间衰减 × 重要性加权）。
+    """按语义找该玩家最相关的 k 条记忆（相似度 × 时间衰减 × 重要性）。
 
-    流程：多捞 3 倍候选 → 三个因子相乘重排 → 取 top-k。
-    time_decay / importance 是消融开关（关掉某因子看通过率变化）。
+    多捞 3 倍候选 → 三因子相乘重排 → 取 top-k。time_decay / importance 是
+    消融开关，关掉某因子看通过率怎么变。
     """
     col = get_collection()
     result = col.query(
         query_embeddings=[get_embedding(query)],
-        n_results=k * 3,                          # 多捞候选，重排后再选 top-k
+        n_results=k * 3,                          # 多捞候选，重排后再取 top-k
         where={"user_id": user_id},
     )
-    # Chroma 的 distances 是"距离"（越小越像），和 ids 一一对应 → 转成相似度
+    # Chroma 的 distances 越小越像，和 ids 一一对应，转成相似度
     distances = result["distances"][0]
     sim_map = {}
     for id_str, dist in zip(result["ids"][0], distances):
-        sim_map[int(id_str)] = 1.0 / (1.0 + dist)   # 距离 0.21 → 相似度 0.83
+        sim_map[int(id_str)] = 1.0 / (1.0 + dist)   # 距离 0.21 对应相似度 0.83
 
     with Session(get_engine()) as session:
         memories = session.execute(
@@ -86,11 +80,11 @@ def retrieve(query: str, user_id: str, k: int = 5,
         ).scalars().all()
 
     def score_memory(mem: Memory) -> float:
-        """综合分 = 语义相似度 × 时间衰减 × 重要性（消融开关可关因子）。"""
+        """综合分 = 语义相似度 × 时间衰减 × 重要性。"""
         sim = sim_map.get(mem.id, 0.0)
         if time_decay:
             age_hours = (datetime.now() - mem.created_at).total_seconds() / 3600
-            decay = 0.5 ** (age_hours / 168)     # 7 天半衰期：过 7 天权重减半
+            decay = 0.5 ** (age_hours / 168)     # 7 天半衰期，过 7 天权重减半
         else:
             decay = 1.0
         if importance:
@@ -103,7 +97,7 @@ def retrieve(query: str, user_id: str, k: int = 5,
     return scored[:k]
 
 
-# ══════════ lore 检索（第二个 collection）══════════
+# lore 检索（第二个 collection）
 
 
 def get_lore_collection():
@@ -113,10 +107,10 @@ def get_lore_collection():
 
 
 def index_lore() -> None:
-    """把 28 条 lore 全量索引进 Chroma（幂等：库里非空就跳过）。
+    """把全部 lore 索引进 Chroma，幂等（库里非空就跳过）。
 
-    与 index_memory 的关键区别：这里传了 documents——
-    lore 没有 SQLite 表，原文必须存在 Chroma 里，检索时直接取回。
+    与 index_memory 的区别：这里要传 documents——lore 没有表，原文只能存
+    Chroma，检索时直接取回。
     """
     col = get_lore_collection()
     if col.count() > 0:
@@ -133,8 +127,7 @@ def index_lore() -> None:
 def search_lore(user_text: str, k: int = 3) -> list[dict]:
     """按语义找最相关的 k 条 lore，返回 [{"category":..., "text":...}]。
 
-    category 的用途：传闻类要加"听人说"前缀——检索结果带分类，
-    LLM 才能知道哪条是传闻。
+    category 有用：传闻要加"听人说"前缀，带分类 LLM 才知道哪条是传闻。
     """
     col = get_lore_collection()
     result = col.query(query_embeddings=[get_embedding(user_text)], n_results=k)

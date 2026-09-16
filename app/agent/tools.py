@@ -1,14 +1,10 @@
 """工具集：6 个 LLM 可调用的工具（3 读 + 3 写）。
 
-make_tools(player_id) 是工具工厂：按玩家生成一套工具。
-player_id 被闭包捕获——LLM 看不到它（系统信息不该暴露给模型），
-每个玩家的工具永远只操作自己的数据，天然多用户隔离。
+make_tools(player_id) 按玩家生成一套工具，player_id 被闭包捕获——LLM 看不到它，
+每个玩家的工具只操作自己的数据，天然多用户隔离。
 
-@tool 装饰器把函数名/docstring/参数转成"工具说明书"发给 LLM；
-LLM 只看说明书决定调不调、怎么调——docstring 就是说明书正文，务必写清楚。
-
-数据格式分层：底层函数返回 dict（Python 之间好用），
-工具层返回 JSON 字符串（LLM 只吃文本）——转换只发生在接口边界。
+@tool 装饰器把函数名 / docstring / 参数转成"工具说明书"发给 LLM，docstring 就是
+说明书正文。底层函数返回 dict，工具层返回 JSON 字符串（LLM 只吃文本）。
 """
 
 import json

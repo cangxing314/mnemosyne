@@ -1,27 +1,13 @@
 """kappa 人工校准：样本抽样 + 盲标表生成。
 
-为什么需要它：
-  评测里 9 条主观场景（A1/A3/A5/A6/B1/B2/E4/E5/E6）没法用代码判，交给
-  裁判模型（qwen-plus）读着判。裁判自己准不准，得用人来对一遍——
-  这就是 kappa（Cohen's kappa）：同一批样本，人判一遍、判官判一遍，
-  算两者的一致性。0.8 以上通常算"高度一致"，判官的数字才敢往外说。
+主观场景（A1/A3/A5/A6/B1/B2/E4/E5/E6）没法用代码判，交给裁判模型 qwen-plus；
+判官自身准不准靠人工复核来量：同批样本人判一遍、判官判一遍，算 Cohen's kappa。
 
-抽样原则：
-  · 每场景 6 条，共 9×6 = 54 条
-  · **分层**：每场景优先抽判 FAIL 的（最多 3 条），再用 PASS 补足——
-    全抽 PASS 会让一致性虚高（判官全判过、人也全判过，kappa 没信息量）
-  · **跨配置**：从 5 个消融格轮转着抽，避免样本全来自同一格的同一批行为
-  · **固定种子**：编号与内容可复现；以后补数据（如 E 桶）只往后追加，
-    已抽的前 36 条不动 → 已经标过的不作废
+抽样原则：每场景 6 条共 54 条；分层优先抽判 FAIL 的（最多 3 条）再用 PASS 补足，
+避免一致性虚高；从 5 个消融格轮转着抽；固定种子，编号与内容可复现。
 
-盲标表**不含**判官的判定结果（否则不叫盲标）；对照答案另存
-data/reports/kappa_answer_key.json，标完再用 kappa_calc.py 算一致性。
-
-用法：
-    python scripts/kappa_sample.py
-产出：
-    docs/D11-kappa盲标表.md              —— 给人填（不含答案）
-    data/reports/kappa_answer_key.json   —— 对照答案（机器读）
+盲标表不含判官结果（否则不叫盲标），对照答案另存 kappa_answer_key.json。
+用法：python scripts/kappa_sample.py
 """
 
 import json
@@ -31,10 +17,10 @@ import random
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORTS = os.path.join(BASE, "data", "reports")
 ABLATION_DIR = os.path.join(REPORTS, "ablation")
-OUT_SHEET = os.path.join(BASE, "docs", "D11-kappa盲标表.md")
+OUT_SHEET = os.path.join(REPORTS, "kappa盲标表.md")
 OUT_KEY = os.path.join(REPORTS, "kappa_answer_key.json")
 
-# 判官场景（scripts/eval_runner.py 里带 judge 字段的 9 条；顺序固定，编号才稳定）
+# 抽样覆盖的判官场景（顺序固定，编号才稳定）
 JUDGE_SCENES = ["A1", "A3", "A5", "A6", "B1", "B2", "E4", "E5", "E6"]
 PER_SCENE = 6
 MAX_FAIL_PER_SCENE = 3   # 每场景最多抽几条 FAIL

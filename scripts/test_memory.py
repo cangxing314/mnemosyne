@@ -1,11 +1,8 @@
 """记忆系统单测。
 
-10 个断言场景，覆盖：写入 / 版本沉底 / 版本链 / key 隔离 / 玩家隔离 / 检索过滤。
-运行（项目根目录）：
-  .venv\\Scripts\\python.exe scripts\\test_memory.py
-全部通过打印 "10/10 PASS"。
-
-约定：每个测试用独立 user_id（u1~u10），自己准备自己的数据，测试间互不污染。
+10 个断言场景，覆盖写入 / 版本沉底 / 版本链 / key 隔离 / 玩家隔离 / 检索过滤。
+约定每个测试用独立 user_id（u1~u10），自己准备数据，测试间互不污染。
+跑法：.venv\\Scripts\\python.exe scripts\\test_memory.py（全通过打印 10/10 PASS）
 """
 
 import sys

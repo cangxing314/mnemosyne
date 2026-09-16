@@ -24,10 +24,9 @@ FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 LANG=C.UTF-8 PYTHONIOENCODING=utf-8
 
 # 构建期显式关掉代理，并把 pip 源加进"不走代理"名单。
-# 为什么必须写：Docker Desktop 会把宿主机的代理设置**注入构建容器**（HTTP_PROXY 指向
-# host.docker.internal:7890）。而本机的代理（Steam++ 的加速服务）默认没开 → 注入进去的
-# 就是一条死路，pip 连代理都连不上、整个构建挂在装包这一步。pip 源用的是清华镜像
-# （国内直连可达），本来就不需要代理——索性关掉，构建结果不依赖宿主代理是否开着。
+# 构建容器会继承宿主的代理设置（HTTP_PROXY 指向 host.docker.internal）；宿主代理
+# 不可达时 pip 连代理都连不上，构建挂在装包这一步。pip 源用清华镜像（国内直连可达），
+# 不需要代理，因此显式清空，构建结果不依赖宿主代理状态。
 ENV HTTP_PROXY= HTTPS_PROXY= http_proxy= https_proxy= NO_PROXY=pypi.tuna.tsinghua.edu.cn,localhost,127.0.0.1
 
 WORKDIR /app

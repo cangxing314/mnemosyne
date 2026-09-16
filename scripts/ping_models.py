@@ -1,12 +1,7 @@
-"""连通性测试 —— ping 智谱 GLM 和 DeepSeek。
+"""连通性测试：ping 智谱 GLM 和 DeepSeek。
 
-两家都走 OpenAI 兼容接口，只需要三样东西：
-  base_url  接口地址
-  api_key   密钥（放在项目根目录的 .env 文件里，不进 git）
-  model     模型名
-
-运行方式（项目根目录下）：
-  .venv\\Scripts\\python.exe scripts\\ping_models.py
+两家都走 OpenAI 兼容接口，需要 base_url + api_key（项目根目录 .env）+ model。
+跑法：.venv\\Scripts\\python.exe scripts\\ping_models.py
 """
 
 import os
@@ -24,8 +19,8 @@ PROVIDERS = [
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "api_key": os.getenv("ZHIPU_API_KEY", ""),
         "model": "glm-5.3",
-        # GLM-5.3 常思考模型：thinking.type 只能 enabled，强度用独立参数 reasoning_effort
-        # （官方文档：low=轻量推理 / high=增强 / max=深度，开发期用 low 省 token 降延迟）
+        # GLM-5.3 是常思考模型：thinking.type 只能 enabled，强度用 reasoning_effort
+        # （官方文档：low / high / max，开发期用 low 省 token 降延迟）
         "extra_body": {"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
     },
     {

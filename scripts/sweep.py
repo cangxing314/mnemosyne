@@ -1,27 +1,11 @@
-"""跨模型 sweep 驱动。
+"""跨模型 sweep 驱动：换厂商换模型，验证长期记忆机制不依赖特定模型。
 
-目的：证明老陈的长期记忆机制**不依赖某一个特定模型**——换厂商、换模型，
-27 场景通过率仍然站得住，这是"跨模型泛化"结论的实测依据。
+三条硬约束：一个模型起一个子进程（graph.py 的 client 在 import 时就建好了，同进程改
+env 不生效）；判官固定 qwen-plus 不动，顺带满足"裁判与被评不同厂商"；记忆路径固定
+--ablation full，全模型同口径。
 
-设计要点（三条都是被逼出来的，别改）：
-  1. **一个模型起一个子进程**：`app/agent/graph.py` 的 `client` 是模块 import 时就
-     建好的，同进程里事后改 os.environ 根本不起作用 → 必须换进程才能换模型。
-  2. **判官固定不动**：`scripts/judge.py` 的 qwen-plus 全程不变。sweep 只动"被评"，
-     裁判恒定，数字才可比；顺带满足"裁判与被评不同厂商"这条铁律。
-  3. **记忆路径固定 `--ablation full`（向量检索）**：检索才是项目真正主张的长期记忆
-     机制；默认的"面查"是绕开架构的旧口径。全模型同口径。
-
-用法：
-  .venv\\Scripts\\python.exe scripts/sweep.py                # 跑 MODELS 里全部（当前 3 家）
-  .venv\\Scripts\\python.exe scripts/sweep.py --only glm-5.2  # 只跑指定的
-  .venv\\Scripts\\python.exe scripts/sweep.py --force          # 已跑过的也重跑
-  .venv\\Scripts\\python.exe scripts/sweep.py --ping-only      # 只验连通性，不跑评测
-  .venv\\Scripts\\python.exe scripts/sweep.py --summary-only   # 只按已有报告重写汇总表
-
-产物：
-  data/reports/sweep/<slug>.json    每模型一份原始报告（eval_runner 写的）
-  data/reports/sweep/_summary.md    汇总对比表
-  data/reports/sweep/_sweep.log     全程日志（后台跑批时靠它看进度）
+用法：--only <模型> 只跑指定模型，--summary-only 只按已有报告重写汇总表，不传跑全部。
+产物：data/reports/sweep/<slug>.json 与 _summary.md、_sweep.log（后台跑批看进度用）。
 """
 import argparse
 import json
@@ -42,36 +26,26 @@ load_dotenv(override=True)
 DS_BASE = "https://api.deepseek.com"
 DASHSCOPE_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
-# (标签, 模型 id, 接口地址, 取哪个环境变量当 key)
-# 顺序 = 跑的顺序：便宜的在前（早失败早止损），最贵的压最后（随时可掐）。
-#
-# 这份清单 = 实际跑过的那三家。
-#   2026-09-14 晚定：清单必须与报告一致，否则别人 clone 下来复现不出报告里的数字。
-#   历史教训：当天下午曾把清单换成"各厂商最新型号"（v4.1-flash / v4-pro / kimi-k3），
-#   结果报告里那三家跑不出来了（`--only deepseek-flash` 直接报"没匹配到任何模型"），
-#   而且默认跑全套会带上 ¥30/M 的 kimi-k3——清单漂移既毁可复现性又烧钱。
-#   **要改清单，先改报告，两件事必须同一轮做。**
-#
-# 三家为什么这么选（9/13–9/14 实测时的可用情况）：
-#    · DeepSeek   官方 /models 的 flash 线，默认大脑模型，也是评测的基准档
-#    · 智谱       GLM-5.3 在百炼上返回「product is not activated」（账号未开通）
-#                 → 取当时可用的最新 glm-5.2
-#    · 月之暗面   kimi-k2.7-code（代码向模型，当第三方对照）
+# (标签, 模型 id, 接口地址, 取哪个环境变量当 key)，顺序 = 跑的顺序：便宜的在前。
+# 清单必须与报告一致，否则 clone 下来复现不出报告里的数字——要改清单先改报告，
+# 两件事同一轮做。
+# 三家：DeepSeek 官方 /models 的 flash 线（基准档）；智谱 GLM-5.3 在该网关返回
+# 「product is not activated」，取可用的 glm-5.2；月之暗面 kimi-k2.7-code（第三方对照）。
 MODELS = [
     ("deepseek-flash",      "deepseek-flash",      DS_BASE,        "DEEPSEEK_API_KEY"),
     ("glm-5.2",             "glm-5.2",             DASHSCOPE_BASE, "DASHSCOPE_API_KEY"),
     ("kimi-k2.7-code",      "kimi-k2.7-code",      DASHSCOPE_BASE, "DASHSCOPE_API_KEY"),
 ]
 
-# 成本估算用的**量级**单价（元 / 百万 token，输入输出混在一起的粗估）。
-# 没逐家核实实时价目，只用来给个数量级；精确金额以各家账单为准。
+# 成本估算的量级单价（元 / 百万 token，输入输出混在一起粗估）。
+# 未逐家核实实时价目，只给数量级；精确金额以各家账单为准。
 PRICE_EST = {
     "deepseek-flash": 3.0,
     "glm-5.2": 10.0,
     "kimi-k2.7-code": 12.0,
 }
 
-# 汇总表里显示用的厂商名（跟 MODELS 的标签对应，纯展示）
+# 汇总表里显示用的厂商名（与 MODELS 标签对应）
 VENDOR = {
     "deepseek-flash": "DeepSeek",
     "glm-5.2": "智谱",
@@ -81,15 +55,13 @@ VENDOR = {
 OUT_DIR = PROJECT_ROOT / "data" / "reports" / "sweep"
 LOG_PATH = OUT_DIR / "_sweep.log"
 
-# 单个模型的跑批超时。**必须给足**：eval_runner 只在全部场景跑完时才写 JSON，
-# 中途被杀 = 该模型整轮白跑（没有断点续跑）。
-# 实测（9/14 凌晨）：deepseek-flash 19 分钟跑完 27 场景；但 glm-4.7 慢得多，
-# 60 分钟只跑到第 14/27 个场景就被 3600s 强杀，48 分钟全废。粗估 glm-4.7 需
-# 约 2 小时（思考型模型，2–5 分钟/轮）→ 给到 4 小时，宁可等也别白跑。
+# 单个模型的跑批超时必须给足：eval_runner 只在全部场景跑完时才写 JSON，中途被杀
+# = 该模型整轮白跑（没有断点续跑）。deepseek-flash 19 分钟跑完 27 场景；思考型模型
+# 约 2–5 分钟/轮，给到 4 小时。
 MODEL_TIMEOUT = 14400
 
-# 真实项目冒烟：跑这几个场景各 1 次，确认模型能在 LangGraph 主链路里工作。
-# A1 = 跨轮记忆（走 perceive/reflect），C1 = 工具调用（走 decide/act 的 function calling）。
+# 冒烟：这几个场景各跑 1 次，确认模型能在 LangGraph 主链路里工作。
+# A1 = 跨轮记忆（perceive/reflect），C1 = 工具调用（decide/act 的 function calling）。
 SMOKE_IDS = ("A1", "C1")
 SMOKE_TIMEOUT = 2400        # 40 分钟（2 个场景，留给思考型模型）
 
@@ -135,13 +107,11 @@ def ping(model_id: str, base_url: str, key_env: str) -> tuple:
 
 
 def check_smoke_report(tmp) -> tuple:
-    """读冒烟产物、判断这次冒烟到底算不算过。返回 (pass?, 说明)。
+    """读冒烟产物，判断这次冒烟算不算过。返回 (pass?, 说明)。
 
-    只看返回码是不够的：eval_runner 对单场景异常是"记 errors 后继续"
-      （故意不炸整批），所以"两个场景全被 API 打回"时 rc 依然是 0。
-      9/14 实踩：kimi-k2.7-code 冒烟两个场景全 400、tokens_total=0，
-      日志却报"冒烟 OK：冒烟通过（7 秒）"（glm 同项要 49–57 秒，7 秒就是秒级失败），
-      放行后白跑一整轮 27 场景。这里单独抽出来，是为了能直接拿旧产物回归测试。
+    光看返回码不够：eval_runner 对单场景异常是记 errors 后继续，所以两个场景全被
+    API 打回时 rc 依然是 0（曾遇到两个场景全 400、tokens_total=0 却报"冒烟 OK"）。
+    单独抽出来也便于拿旧产物做回归测试。
     """
     try:
         rep = read_report(str(tmp))
@@ -159,11 +129,10 @@ def check_smoke_report(tmp) -> tuple:
 
 
 def smoke(model_id: str, base_url: str, key_env: str) -> tuple:
-    """在**真实项目**里先跑 2 个场景，确认模型能在 LangGraph 主链路里工作。
+    """在真实项目里先跑 2 个场景，确认模型能在 LangGraph 主链路里工作。
 
-    为什么需要：API 能调通 ≠ 项目里跑得通（工具调用格式、流式、JSON 解析都可能挂）。
-    9/14 凌晨 glm-4.7 白跑 60 分钟的教训——那次没有任何前置检查，直到跑到一半
-    才发现慢得离谱，整轮报废。现在不过冒烟就跳过，别浪费几小时。
+    API 能调通不等于项目里跑得通（工具调用格式、流式、JSON 解析都可能失败）。
+    冒烟不通过即跳过。
     """
     tmp = OUT_DIR / ("_smoke_%s.json" % slug_of(model_id))
     cmd = [sys.executable, "scripts/eval_runner.py",
@@ -243,12 +212,10 @@ def read_report(path: str) -> dict:
 
 
 def summarize(runs: list = None) -> str:
-    """把 data/reports/sweep/ 下**所有**已完成的报告汇总成一张对比表。
+    """把 data/reports/sweep/ 下所有已完成的报告汇总成一张对比表。
 
-    ⚠️ 扫目录、而不是只看本次传入的 runs：sweep 支持 --only 分批跑，只看 runs
-    会把之前批次已跑完的模型整体漏掉（9/14 凌晨实踩：先跑 6 个、中途改 3 个）。
-    目录里每个不以 "_" 开头的 <slug>.json 都是一个跑完的模型；runs 只用来补
-    "失败 / 超时 / 跳过"这类没产出文件的格子。
+    扫目录而不是只看本次传入的 runs：sweep 支持 --only 分批跑，只看 runs 会漏掉
+    之前批次跑完的模型。runs 只用来补"失败/超时/跳过"这类没产出文件的格子。
     """
     secs_of = {r["label"]: r.get("seconds") for r in (runs or [])}
 
@@ -263,7 +230,7 @@ def summarize(runs: list = None) -> str:
         label = d.get("label") or path.stem
         scenes = d.get("scenes") or []
         bucket = {}
-        err_runs = 0                           # 含"执行异常"的 run 数（见下面表格尾注）
+        err_runs = 0                           # 含执行异常的 run 数（见表格尾注）
         for sc in scenes:
             b = sc.get("bucket") or "?"
             passes = [p for p in (sc.get("passes") or []) if isinstance(p, bool)]
@@ -308,9 +275,8 @@ def summarize(runs: list = None) -> str:
             return "—"
         return "%d/%d" % (v["pass"], v["run"])
 
-    # 通过率后面挂异常标记：报告里含"执行异常"的 run 是**接口/判官侧失败**，
-    #   不是模型答错，直接平均进去会把数字压低、还看不出原因（9/14 实例：
-    #   glm-5.2 首轮 60.5%，其中 32/81 个 run 是欠费 400）。有异常就显式标出来。
+    # 通过率后面挂异常标记：含"执行异常"的 run 是接口/判官侧失败、不是模型答错，
+    # 平均进去会把数字压低还看不出原因（曾有模型首轮 60.5%，其中 32/81 个 run 是欠费 400）。
     def rate_cell(row):
         s = "**%d/%d = %.1f%%**" % (row["pass"], row["run"], row["rate"])
         if row.get("err_runs"):

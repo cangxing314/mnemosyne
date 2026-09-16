@@ -1,19 +1,12 @@
-"""kappa 校准：读盲标表 + 答案表 -> 算 Cohen's kappa。
+"""kappa 校准：读盲标表 + 对照答案，算 Cohen's kappa。
 
-为什么不能只看一致率：
-  54 条里判官判了 51 条 PASS、3 条 FAIL。若你也几乎全判 PASS，
-  "一致率"会冲到 94%+ —— 但那不代表你俩判得一样，只代表"PASS 太多了，
-  闭着眼填 PASS 也能蒙对"。kappa 就是把"闭眼蒙"的那部分先扣掉：
-      κ = (实际一致率 - 瞎猜期望一致率) / (1 - 瞎猜期望一致率)
-  κ=1 完全一致 / κ=0 与瞎猜无异 / κ<0 还不如瞎猜。
+不能只看一致率——判官几乎全判 PASS 时一致率能冲到 94%+，但那只是 PASS 太多、闭着眼
+填也能蒙对。kappa 把瞎猜蒙对的部分扣掉：
+    κ = (实际一致率 - 瞎猜期望一致率) / (1 - 瞎猜期望一致率)
+样本偏斜时 κ 方差大，同时输出 PABAK（2×一致率-1）。
 
-正因样本偏斜，本脚本除 κ 外**同时输出 PABAK**（2×一致率-1）：
-它不做"扣掉瞎猜"这一步，在偏斜样本上比 κ 稳，两个数一起看才不会误判。
-
-用法（先把 docs/D11-kappa盲标表.md 里的"判定："逐条填上 PASS 或 FAIL）：
-    python scripts/kappa_calc.py
-产出：
-    data/reports/kappa_result.md   —— 结果报告（含分歧清单，供复盘）
+用法：先把 kappa盲标表.md 的"判定："逐条填 PASS/FAIL，再跑本脚本，
+结果写 data/reports/kappa_result.md。
 """
 
 import json
@@ -22,11 +15,11 @@ import os
 import re
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SHEET = os.path.join(BASE, "docs", "D11-kappa盲标表.md")
+SHEET = os.path.join(BASE, "data", "reports", "kappa盲标表.md")
 KEY = os.path.join(BASE, "data", "reports", "kappa_answer_key.json")
 OUT = os.path.join(BASE, "data", "reports", "kappa_result.md")
 
-# 标注可能写英文或中文，全部宽容接受；FAIL 的写法必须先判，
+# 标注可能写英文或中文，都接受；FAIL 的写法必须先判，
 # 否则"不通过"会被 PASS 的"通过"误吞。
 FAIL_WORDS = ("FAIL", "不通过", "不符", "挂", "错", "否", "NO", "✗", "×", "X")
 PASS_WORDS = ("PASS", "通过", "符合", "过", "对", "是", "YES", "✓", "√", "O")
@@ -35,9 +28,8 @@ PASS_WORDS = ("PASS", "通过", "符合", "过", "对", "是", "YES", "✓", "�
 def parse_sheet() -> tuple:
     """解析盲标表，返回 ({no: bool}, 缺失编号列表)。
 
-    True=人判 PASS，False=人判 FAIL，None=没填。
-    只在"判定"标记与"理由"标记之间取值——判据文字里本身带"判 FAIL"之类
-    字样，若不限定范围会被误读（A1 的判据原文就有"判 FAIL"）。
+    True=人判 PASS，False=人判 FAIL，None=没填。只在"判定"与"理由"标记之间取值：
+    判据文字里本身带"判 FAIL"字样（A1 的判据原文就有），不限定范围会被误读。
     """
     with open(SHEET, "r", encoding="utf-8") as f:
         text = f.read()
@@ -76,7 +68,7 @@ def cohen_kappa(pairs: list) -> dict:
     pe = p_h_pass * p_j_pass + (1 - p_h_pass) * (1 - p_j_pass)
     kappa = (po - pe) / (1 - pe) if pe != 1 else float("nan")
     pabak = 2 * po - 1
-    # κ 的近似标准误（Cohen 1960 简化式），用来判断"这个 κ 稳不稳"
+    # κ 的近似标准误（Cohen 1960 简化式）
     se = math.sqrt(po * (1 - po) / (n * (1 - pe) ** 2)) if pe != 1 else float("nan")
 
     return {"n": n, "a": a, "b": b, "c": c, "d": d, "po": po, "pe": pe,

@@ -1,13 +1,8 @@
-"""基线报告生成器 —— 把跑批器的 JSON 结果渲染成人读的 Markdown。
+"""基线报告生成器：把跑批 JSON 渲染成人读的 Markdown。
 
-单独一个脚本是为了**可复现**：要做"改进前后对比"，必须能从两份 JSON 机械地
-生成两份可比的报告；手写一份会随代码变化而失真。
-
-跑法（项目根目录）：
-  .venv\\Scripts\\python.exe scripts/make_report.py                      ← 取 data/reports 里最新的 JSON
-  .venv\\Scripts\\python.exe scripts/make_report.py data/reports/x.json -o data/reports/report.md
-  .venv\\Scripts\\python.exe scripts/make_report.py 新.json --compare 旧.json -o data/reports/对比.md
-产物默认写到跟 JSON 同名的 .md。`--compare` 追加「前后对比」章节（前后对比用）。
+单独成脚本是为了可复现——改进前后对比必须从两份 JSON 机械生成，手写会随代码失真。
+产物默认写到跟 JSON 同名的 .md；--compare 旧.json 追加「前后对比」章节。
+跑法：.venv\\Scripts\\python.exe scripts/make_report.py [JSON路径]
 """
 import argparse
 import json
@@ -43,9 +38,8 @@ def scene_index(payload: dict) -> dict:
 def compare_section(cur: dict, base: dict) -> list:
     """「前后对比」章节：把两份跑批 JSON 摆在一起比。
 
-    改进前后对比、跨模型 sweep 都用这段——同一套逻辑出可复现的数字，不手抄。
-    先做可比性自检（模型/判官/重复次数），不一致就显式警告：
-    数字能不能比是事实问题，不能让读者自己想。
+    改进前后对比、跨模型 sweep 都用这段。先做可比性自检（模型/判官/重复次数），
+    不一致就显式警告——数字能不能比是事实问题，不能让读者自己想。
     """
     out = []
     add = out.append
@@ -108,9 +102,9 @@ def compare_section(cur: dict, base: dict) -> list:
 
 
 def render(payload: dict, compare: dict | None = None) -> str:
-    """payload 是 eval_runner.save_json 写出的那个 dict。
+    """payload 是 eval_runner.save_json 写出的 dict。
 
-    compare 传另一批的 payload 时，报告末尾追加「前后对比」章节。
+    compare 传另一批的 payload 时，末尾追加「前后对比」章节。
     """
     stats = payload["usage"]
     overall = payload["overall_rate"]
@@ -177,8 +171,8 @@ def render(payload: dict, compare: dict | None = None) -> str:
                 add(f"- 第 {i + 1} 次 [{mark}]：{detail}")
             reps = rec.get("fail_replies", [])
             if reps:
-                # 原文必须进报告：只写"命中现代词=['效率']"根本判不出是模型错还是断言错
-                # （9/11 实战：E1 的失败原文是「"效率"我听懂了，你夸我打铁快」——断言误判）
+                # 原文必须进报告：只写"命中现代词=['效率']"判不出是模型错还是断言错。
+                # E1 那次失败原文是「"效率"我听懂了，你夸我打铁快」，实际是断言误判。
                 add("")
                 add("失败那几轮老陈的原话：")
                 add("")
@@ -202,12 +196,12 @@ def render(payload: dict, compare: dict | None = None) -> str:
     add("> 「每轮」= 一条玩家消息触发的全部 LLM 调用之和（decide(+act 回环)+respond+reflect），"
         "即玩家发出消息到收到回复的等待时长。")
     add("> 成本是**上限**：`turn_log` 只记了 total_tokens，没拆输入/输出、也不知道缓存命中，"
-        "所以按「全部 token 都按输出价、且按高峰价」估——真实账单只会更低。")
+        "所以按「全部 token 都按输出价、且按高峰价」估，结果为上限。")
     add("")
 
     add("## 五、读这份报告必须知道的事")
     add("")
-    add("1. **单次结果不可作数**：本项目已有实证——A2 场景同代码同断言，9/10 FAIL、9/11 三连 PASS。")
+    add("1. **单次结果不可作数**：本项目已有实证——A2 场景同代码同断言，前一天 FAIL、次日三连 PASS。")
     add("   所以一切结论看 `repeat` 次的比例，不看去掉重复的「跑一次」。")
     add("2. **客观锚 vs Judge 的可信度不同**：客观锚查库/正则，确定性；Judge 有随机性，")
     add("   需用 Cohen's kappa 交叉校准后才好当硬指标。")
@@ -228,7 +222,7 @@ def main():
                         help="输出的 .md 路径；默认与 JSON 同名（改后缀）")
     parser.add_argument("--label", default=None,
                         help="覆盖报告标题里的批次名（JSON 里 label 为空时用它补，"
-                             "如 --label D9基线）")
+                             "如 --label baseline）")
     parser.add_argument("--model", default=None,
                         help="覆盖被评模型名（旧版跑批 JSON 缺 model 字段时用它补，"
                              "值应从沙盒 turn_log 取证，别凭印象填）")

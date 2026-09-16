@@ -1,9 +1,7 @@
 """Function calling 格式验证（GLM-5.3 vs DeepSeek）。
 
-目的：写 6 个 @tool 之前，先探明两家模型的工具调用返回格式，
-确认 OpenAI 兼容的 tools 参数能不能直接用、返回结构一不一致。
-
-运行：.venv\\Scripts\\python.exe scripts\\ping_toolcall.py
+探两家模型的工具调用返回格式，确认 OpenAI 兼容的 tools 参数能否直接用、结构是否一致。
+跑法：.venv\\Scripts\\python.exe scripts\\ping_toolcall.py
 """
 
 import json

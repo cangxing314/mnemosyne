@@ -25,9 +25,9 @@ def replay(player_id: int = 1) -> None:
         print(f"玩家 {player_id} 还没有对话记录")
         return
 
-    print(f"═══ 玩家 {player_id} 对话回放（{len(logs)} 轮）═══")
+    print(f"=== 玩家 {player_id} 对话回放（{len(logs)} 轮）===")
     for log in logs:
-        print(f"\n── 第 {log.turn} 轮 ──")
+        print(f"\n-- 第 {log.turn} 轮 --")
         print(f"玩家：{log.user_message}")
         print(f"老陈：{log.npc_reply}")
         if log.tool_name:

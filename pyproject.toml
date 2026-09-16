@@ -3,7 +3,7 @@ name = "mnemosyne"
 version = "0.1.0"
 description = "NPC Agent with long-term memory and self-evaluation (LangGraph + SQLite + Chroma)"
 authors = [
-    { name = "cangxing314", email = "2625399797@qq.com" }
+    { name = "cangxing314", email = "293744671+cangxing314@users.noreply.github.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [
@@ -12,9 +12,8 @@ dependencies = [
     "sqlalchemy>=2.0.52",
     "langgraph>=0.4.0",
     "langgraph-checkpoint-sqlite>=2.0.0",
-    # ↓ Web 版（api.py / SSE 流式）依赖，此前漏写在这里：
-    #   结果 pyproject 与实际依赖脱节——按它装包会缺一半、跑不起来。
-    #   做 Docker 镜像时暴露出来，一并补齐（版本对齐 .venv 实测）。
+    # Web 版依赖：fastapi / uvicorn / chromadb（bootstrap 与镜像都需要）。
+    # 版本与本地开发环境对齐。
     "fastapi>=0.141.1",
     "uvicorn>=0.52.4",
     "chromadb>=1.5.9",

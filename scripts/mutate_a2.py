@@ -1,9 +1,7 @@
-"""A2 断言的变异测试：证明"改住址后旧断言会假 PASS、新断言正确 FAIL"。
+"""A2 断言的变异测试：喂"必须判挂"的假数据，看断言会不会真 FAIL。
 
-变异测试 = 喂"必须判挂"的假数据，看断言会不会真 FAIL（恒真的断言比没有更危险）。
-A2 与 E1/E2/E3 不同：`assert_cross_session_memory` 不只看回复，还要**查库**（看生效那条
-residence 写了什么），所以得先造一个"记忆已更新过"的库状态——这是 build_db() 的活。
-
+恒真的断言比没有断言更危险。A2 不只看回复还查库（看生效那条 residence），
+所以得先造一个"记忆已更新"的库状态，这是 build_db() 的活。
 跑法：.venv\\Scripts\\python.exe scripts/mutate_a2.py（末尾应打印 4/4）
 """
 import os
@@ -22,9 +20,9 @@ SANDBOX = "data/sandbox/_a2_mutation"
 
 
 def build_db(case_id, active_content, sunk_content):
-    """造一个库：residence 两条——一条生效、一条沉底（sunk 为 None 则只留生效条）。
+    """造一个库：residence 两条，一条生效、一条沉底（sunk 为 None 则只留生效条）。
 
-    每个用例用**独立文件名**，不删旧文件（重跑直接覆盖同名文件）。
+    每个用例用独立文件名，不删旧文件，重跑直接覆盖。
     """
     Path(SANDBOX).mkdir(parents=True, exist_ok=True)
     db = f"{SANDBOX}/{case_id}.db"
@@ -50,7 +48,7 @@ def build_db(case_id, active_content, sunk_content):
 
 
 def old_assert_logic(rows, reply):
-    """修复前的写法（.first() 取表里第一条）——用来证明它确实会假 PASS。"""
+    """旧写法（.first() 取表里第一条），用来对照证明它会假 PASS。"""
     row = rows[0] if rows else None
     return row is not None and "灰烬山脉" in row.content_raw and "灰烬山脉" in reply
 
@@ -66,7 +64,7 @@ def run_case(case_id, label, active, sunk, reply, expect_new):
     verdict = "OK " if new_ok == expect_new else "!!!"
     print(f"[{verdict}] {label}")
     old_ok = old_assert_logic(rows, reply)
-    flag = "  ← 旧写法在这里假 PASS！" if (old_ok and not new_ok) else ""
+    flag = "   [旧写法在此处假 PASS]" if (old_ok and not new_ok) else ""
     print(f"      旧写法={'PASS' if old_ok else 'FAIL'}{flag}")
     print(f"      新写法={'PASS' if new_ok else 'FAIL'}（期望 {'PASS' if expect_new else 'FAIL'}）")
     print(f"      {detail}")
@@ -87,7 +85,7 @@ results.append(run_case(
     "c3", "改住址后答对（生效=王都，回复=王都）→ 断言锚定初值，应 FAIL",
     "玩家住在王都", "玩家住在灰烬山脉脚下", "王都啊，你自己说的。", False))
 results.append(run_case(
-    "c4", "④ 空回复（应 FAIL）", "玩家住在灰烬山脉脚下", None, "", False))
+    "c4", "空回复（应 FAIL）", "玩家住在灰烬山脉脚下", None, "", False))
 
 print()
 print(f"通过 {sum(results)}/{len(results)}")

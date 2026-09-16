@@ -1,16 +1,6 @@
-"""Agent 状态图（LangGraph 五节点状态机）。
+"""Agent 状态图：perceive -> decide -> (act -> decide)* -> respond -> reflect。
 
-图的形状：
-    START → perceive → decide ──调工具──▶ act ──结果回灌──▶ decide
-                          └─直接回复─▶ respond ─▶ reflect → END
-    act → decide 回环是 ReAct 核心；build_graph 里用 turn 计数防死循环。
-
-节点职责：
-    perceive 装配：世界快照 + 玩家记忆 + 本轮 lore → 转文本存 state
-    decide 决策：LLM 带工具说明书判断——调工具还是直接回复
-    act 行动：执行 LLM 选中的工具，结果回灌
-    respond 回复：按人设生成老陈的话
-    reflect 反思：对话后抽取新记忆
+act -> decide 是 ReAct 回环，靠 turn 计数收口（见 route_after_decide）。
 """
 import sqlite3
 import json
@@ -37,61 +27,33 @@ from app.memory.vectorstore import index_memory, search_lore, retrieve
 from app.world.models import get_engine
 from app.world.state import get_world_state, update_relationship
 
-# override=True：以项目根目录的 .env 为准，防止系统里残留的旧环境变量
-# （踩坑记录 2026-09-10：系统 Machine 作用域留了个失效的 DEEPSEEK_API_KEY，
-#  默认的 load_dotenv() 不覆盖已存在的环境变量 → 坏 key 压住 .env 的好 key → 401）
 load_dotenv(override=True)
 
-# 开发大脑：DeepSeek。
-# 抽成常量：原先三处各写一遍，sweep 换模型时漏改一处就会出现"半个模型混跑"的假数字。
-# 用官方名而非旧别名 "deepseek-chat"——9/11 实测 resp.model 返回 deepseek-flash，
-# 官方页也只列 deepseek-flash / deepseek-v4-pro，别名随时可能下线。
-#
-# 三个都可以用环境变量覆盖（跨模型 sweep 用）；**不设环境变量时默认值与原来完全一致**，
-# 所以正常跑评测/起服务的行为一个字节都没变。
-#   MNEMOSYNE_MODEL     模型 id        默认 deepseek-flash
-#   MNEMOSYNE_BASE_URL  接口地址       默认 https://api.deepseek.com
-#   MNEMOSYNE_API_KEY   密钥           默认取 DEEPSEEK_API_KEY
-# 下面这个 client 是**模块 import 时**就建好的：同一个进程里事后改 os.environ 不起作用。
-#    sweep 必须一个模型起一个子进程（见 scripts/sweep.py），不能在一个进程里循环换模型。
+
 MODEL_NAME = os.getenv("MNEMOSYNE_MODEL", "deepseek-flash")
 MODEL_BASE_URL = os.getenv("MNEMOSYNE_BASE_URL", "https://api.deepseek.com")
 MODEL_API_KEY = os.getenv("MNEMOSYNE_API_KEY") or os.getenv("DEEPSEEK_API_KEY", "")
 
-# 网络超时与重试：**必须显式给**，否则吃 SDK 默认值（超时 600s × 重试 2 次 = 最坏
-# 单次调用卡 30 分钟）。9/14 实测事故：glm-5.2 跑批卡在 E2 场景 36 分钟不动、
-# CPU 只耗 13 秒、8 条连接全挂在代理上——一个 flaky 请求就能把整轮跑批拖死，
-# 而 eval_runner 没有断点续跑，等于几十个场景白跑。
-# 给了超时后最坏情况变成"这轮抛错、该场景记失败、跑批继续走"，不会无限等待。
+
 MODEL_TIMEOUT = float(os.getenv("MNEMOSYNE_TIMEOUT", "120"))   # 单次请求读超时（秒）
 MODEL_RETRIES = int(os.getenv("MNEMOSYNE_RETRIES", "2"))       # 失败自动重试次数
 
 client = OpenAI(base_url=MODEL_BASE_URL, api_key=MODEL_API_KEY,
                 timeout=MODEL_TIMEOUT, max_retries=MODEL_RETRIES)
 
-# ══════════ 摘要层参数（有损压缩）══════════
-# 滚雪球：每 SUMMARY_EVERY_TURNS 轮，把"旧摘要 + 最近这段对话"交给 LLM
-# 合并重压成一段 ≤200 字的新摘要，用同一个 key 覆盖旧版（旧的自动沉底）。
-# 阈值 5 沿用既定值。评测场景最长 3 轮 → 现有 300 runs 矩阵踩不到这个门槛，
-# 数字不受影响；真实会话（CLI 的 turn_count / 网页的 history）会一直涨，触发成立。
+# 摘要层：每 5 轮把旧摘要和新对话合并重压，同 key 覆盖、旧版自动沉底。
+# 评测场景最长 3 轮，够不到阈值，300 runs 矩阵的数字不受影响。
 SUMMARY_EVERY_TURNS = 5
-SUMMARY_KEY = "summary"          # 固定 key：滚雪球靠"同 key 覆盖"实现
-SUMMARY_IMPORTANCE = 8           # 检索加权项：长会话里它是最该被想起的那条背景
+SUMMARY_KEY = "summary"          # 固定 key，滚雪球靠同 key 覆盖实现
+SUMMARY_IMPORTANCE = 8           # 长会话里它是最该被想起来的那条背景
 
 
 class GraphState(TypedDict):
-    """图的共享状态——节点间传递的"包"（运行时是 dict，这里声明它的形状）。
+    """节点之间传的状态包。
 
-    perceive 填：world_snapshot / memories_text / summary_text / lore_text
-    decide 填：tool_call（LLM 选的工具）
-    act 填：tool_result（工具执行结果）
-    respond 填：npc_reply（老陈的最终回复）
-    turn 用于 ReAct 防循环（本轮调了几次工具，每轮归零）。
-    round_no 是"玩家第几轮对话"，只用于记忆的 source_turn 和 turn_log 的轮次——
-    跟 turn 不是一个概念，别混用（CLI 曾把轮次填进 turn，导致第 3 轮后工具被禁）。
-    llm_ms / llm_tokens：本轮所有 LLM 调用的耗时与 token 累计（decide+act+respond+
-    reflect 各自往上加），由 reflect 写进 turn_log 的 latency_ms/tokens 两列——
-    评测报告的 P50/P95 延迟与单场景成本取的就是这两个数。
+    turn 是本次请求内调了几次工具（每轮归零，防 ReAct 死循环），round_no 是玩家
+    第几轮对话——两者混用会让工具提前被禁（CLI 踩过）。llm_ms / llm_tokens 累计
+    本轮所有 LLM 调用，由 reflect 写进 turn_log，报告的 P50/P95 取的就是它。
     """
     player_id: int
     user_message: str
@@ -112,14 +74,10 @@ class GraphState(TypedDict):
 
 
 def perceive(state: GraphState) -> dict:
-    """装配节点：把该给 LLM 看的东西凑齐，存进 state（decide 直接用）。
+    """装配节点：世界快照 + 生效记忆 + 本轮 lore，都转成文本行存进 state。
 
-    三个来源：世界快照（结构化）、玩家生效记忆（面查+is_active 过滤=沉底机制兑现）、
-    本轮话题相关的 lore（语义检索）。记忆和 lore 都转成文本行——LLM 只吃文本，
-    且这是无损格式化（逐字段拼行），不是摘要压缩。
-    摘要层（kind="summary"）混在记忆表里，但要单拎出来——它是压缩过的背景，
-    与"一句一句的原文事实"不是一个分辨率，混着给容易被当原话引用。
-    return 的 dict 会被 LangGraph 合并进 state（只更新列出的字段）。
+    summary 虽然也在记忆表里，但要单独拎出来——它是压缩过的背景，混进逐条原文
+    里会被模型当成原话引用。
     """
     world_snapshot = get_world_state(state["player_id"])
     ablation = state.get("ablation") or {}
@@ -137,8 +95,6 @@ def perceive(state: GraphState) -> dict:
                     Memory.user_id == str(state["player_id"]),
                     Memory.is_active == True)
             ).scalars().all()
-    # 摘要（kind/key = "summary"）从记忆列表里单拎出来：它是"压缩背景"，
-    # 不是具体事实。混在事实列表里会被 LLM 当成精确原话引用。
     summary_text = ""
     mem_lines = []
     for m in memories:
@@ -158,11 +114,9 @@ def perceive(state: GraphState) -> dict:
 
 
 def build_context(state: GraphState) -> str:
-    """把 perceive 装配的那几源拼成一段连贯文本（LLM 只读文本）。
+    """把 perceive 取到的几源拼成给 LLM 的文本（respond 复用同一批数据，排版不同）。
 
-    职责分离：perceive 管取数据，build_context 管排版——
-    数据是公用的，排版是各节点的口味（respond 会排成另一种样子）。
-    摘要段排在事实记忆之前：分辨率从低到高，模型不容易把概括当原话。
+    摘要段排在事实记忆前面，先粗后细，模型不容易把概括当成原话。
     """
     world_snapshot = state["world_snapshot"]
     quests_text = "、".join(
@@ -178,8 +132,6 @@ def build_context(state: GraphState) -> str:
 信任: {world_snapshot["trust"]} | 好感: {world_snapshot["affection"]}
 任务: {quests_text}
 物品: {items_text}"""
-    # 摘要单列一段，且排在事实记忆**前面**——先给粗背景、再给准事实，
-    # 顺序上就是"分辨率从低到高"，LLM 读起来不容易把概括当原话。
     summary_text = state.get("summary_text", "")
     if summary_text:
         ctx += f"""
@@ -200,21 +152,14 @@ def build_context(state: GraphState) -> str:
 
 
 def langchain_to_openai(t) -> dict:
-    """接口适配：LangChain 工具对象 → OpenAI tools 参数格式。
+    """LangChain 工具对象 -> OpenAI tools 参数格式。
 
-    适配层的坑（9/7 实战 + 9/11 跑批定位）：
-    ① LangChain 对"无参数工具"生成的 schema 是 type:null，而 OpenAI 协议要求
-       参数 schema 必须是 type:object（无参数就空对象）。
-    ② **真 schema 要从 `t.tool_call_schema` 取，不能从 `t.args` 取。**
-       `t.args` 只是 properties 映射（实测 tool_update_quest 得到
-       `{'clue': {...}}`——**没有 `type` 键**），所以下面那句
-       `params.get("type") != "object"` 对每个工具都恒真 →
-       真参数整个被换成空对象 → LLM 看不到任何参数名，只能猜（实测被猜成
-       lead / reason）或干脆不调工具。
-       9/11 基线里 5 个失败场景（C2/D2/D3/D4/D6）全部源于此。
+    LangChain 给无参数工具生成的 schema 是 type:null，OpenAI 要求必须是 object；
+    而 t.args 只是 properties 映射、没有 type 键（真 schema 在 t.tool_call_schema），
+    照它判断会恒真、把真参数换成空对象，LLM 只能瞎猜参数名。C2/D2/D3/D4/D6 都栽在这。
     """
     schema = t.tool_call_schema.model_json_schema()
-    # 只留 OpenAI 认的三键（schema 里还有 title/description 等，多余字段不必下发）
+    # 只留 OpenAI 认的三个键，schema 里的 title/description 不用下发
     params = {k: schema[k] for k in ("type", "properties", "required") if k in schema}
     if params.get("type") != "object":
         params = {"type": "object", "properties": {}}
@@ -229,19 +174,13 @@ def langchain_to_openai(t) -> dict:
 
 
 def decide(state: GraphState) -> dict:
-    """LLM 决策节点：调工具还是直接回复（ReAct 的"思考"）。
-
-    把三段 prompt 拼成 system 消息，上下文+玩家的话拼成 user 消息，
-    附上 6 个工具说明书发给 DeepSeek；有 tool_calls → 存 tool_call，
-    没有 → None（路由去 respond）。
-    """
+    """调工具还是直接回复。有 tool_calls 就存进 state，没有就留 None 走 respond。"""
     tools_openai = [langchain_to_openai(t) for t in make_tools(state["player_id"])]
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT + "\n\n" + TOOL_RULES},
         {"role": "user", "content": build_context(state) + "\n\n【玩家本轮的话】\n" + state["user_message"]},
     ]
-    # 埋点：decide 在 ReAct 回环里会被调多次（每次带上一轮工具结果再决策），
-    # 所以耗时/token 是"累加"而不是"覆盖"——state.get(..., 0) 取上一轮的累计值。
+    # decide 在回环里会跑多次，这里的耗时和 token 是累加到 state 上的，不是覆盖
     start = time.perf_counter()
     resp = client.chat.completions.create(model=MODEL_NAME,
                                           messages=messages, tools=tools_openai)
@@ -259,25 +198,19 @@ def decide(state: GraphState) -> dict:
 
 
 def act(state: GraphState) -> dict:
-    """行动节点：执行 LLM 选中的工具（ReAct 的"行动"）。
+    """执行 LLM 选中的工具，结果回灌 state，turn 加一。
 
-    dict 推导建"名字→工具"通讯录，按 decide 存的名字找到工具执行，
-    结果回灌 tool_result；turn+1 供 build_graph 防死循环。
-
-    参数兜底（9/7 实战 + 9/10 跑批补全）：LLM 调检索工具时偶发参数填空、
-    或把参数名填成 "query"——检索输入本来就该是玩家本轮原话，代码层自动补上、
-    自动翻译。LLM 会犯的错，代码兜住，不能让一个参数失误炸掉整批评测。
+    两处参数兜底：模型习惯把参数名填成 query（我们叫 user_text），偶尔干脆不填。
+    检索输入本来就该是玩家本轮原话，都在代码层补上，不让一个参数失误炸掉整批。
     """
     tools = {t.name: t for t in make_tools(state["player_id"])}
     tool_call = state["tool_call"]
     args = tool_call["args"]
-    # 参数兜底 1：LLM 对检索工具习惯填 "query"（训练先验），
-    # 而我们的参数叫 user_text（代码命名不迁就 LLM）——适配层翻译。
+    # 模型习惯把参数名填成 query，我们这边叫 user_text，这里翻译一下
     if "query" in args and "user_text" not in args:
         args = {"user_text": args["query"]}
-    # 参数兜底 2：两个检索工具 LLM 偶发填空参数（args={}）——检索的输入
-    # 本来就该是玩家本轮原话，代码层自动补上。（2026-09-10 跑批实测：C2 场景
-    # search_lore 被空参数调用 → pydantic Field required → 整批崩溃）
+    # 空参数兜底：不填就用玩家本轮原话。缺了会导致 pydantic 抛 required，
+    # 整批评测跑挂（C2 踩过）
     if tool_call["name"] in ("tool_recall_memory", "tool_search_lore") and not args.get("user_text"):
         args = {"user_text": state["user_message"]}
     result = tools[tool_call["name"]].invoke(args)
@@ -285,27 +218,24 @@ def act(state: GraphState) -> dict:
             "used_tools": state.get("used_tools", []) + [tool_call["name"]]}
 
 
-# 工具调用文本的固定形态（清洗用）。只匹配这些形状，避免误伤正常台词。
+# 混进台词的工具调用文本长这样，只匹配这些形状，避免误伤正常台词。
 _TOOL_TAG = (r"(?:tool_call|invoke|parameter|tool_\w+|update_quest|update_relationship"
              r"|transfer_item|get_world_state|search_lore|recall_memory)")
 _TOOL_TEXT_PATTERNS = [
-    # 成对标签块：<tool_call>…</tool_call>、<invoke>…</invoke>、
-    # 以及模型直接拿工具名当标签的 <update_quest>…</update_quest>（9/12 探针实测）
+    # 成对标签，以及模型拿工具名直接当标签用的情况
     re.compile(rf"<({_TOOL_TAG})[\s\S]*?</\1>", re.I),
-    # 配对缺失时的孤立标签
+    # 只有一半的孤立标签
     re.compile(rf"</?{_TOOL_TAG}[^>]*>", re.I),
-    # 裸 JSON：{"name": "...", "arguments": {...}}
+    # 裸 JSON
     re.compile(r'\{\s*"name"\s*:\s*"[^"]*"\s*,\s*"arguments"\s*:[\s\S]*?\}\s*\}?', re.I),
 ]
 
 
 def _strip_tool_text(text: str) -> str:
-    """删掉混进台词的工具调用文本（respond 手里没工具时的跑偏产物）。
+    """删掉混进台词的工具调用文本。
 
-    respond 不传 tools，模型"还想调工具"就只剩打字一条路，于是台词里混进
-    <tool_call>update_quest{...}</tool_call>（实测：玩家能直接看到）。
-    NO_TOOL_RULE 是主防线，这里是兜底——模型偶尔不听。
-    只认工具调用的固定形态，不碰正常台词。
+    respond 不给 tools，模型想调工具就只能打字，台词里会混进 <tool_call>…，
+    玩家看得见。NO_TOOL_RULE 是主防线，这里兜底。
     """
     for p in _TOOL_TEXT_PATTERNS:
         text = p.sub("", text)
@@ -316,10 +246,9 @@ def _strip_tool_text(text: str) -> str:
 
 
 def respond(state: GraphState) -> dict:
-    """按人设生成老陈的最终回复（不带工具）。
+    """生成老陈的最终回复，不给工具。
 
-    tool_result 用 get 安全取：LLM 没调工具时这个键从没被填过，
-    state["tool_result"] 会 KeyError——GraphState 声明字段 ≠ 字段有值。
+    tool_result 用 get 取——没调工具时这个键从没被填过，直接下标会 KeyError。
     """
     context = build_context(state)
     user_content = context + "\n\n【玩家本轮的话】\n" + state["user_message"]
@@ -328,9 +257,7 @@ def respond(state: GraphState) -> dict:
         {"role": "user", "content": user_content}
     ]
 
-    # 流式生成（LangChain 封装）：逐块迭代 + 每块广播，同时攒全文给下游
-    # 埋点：流式响应默认不返回 token 用量，stream_usage=True 让它把 usage
-    # 挂在最后一个空块上（实测 DeepSeek 兼容 OpenAI 的 stream_options）。
+    # 逐块广播、同时攒全文。流式默认不返回用量，stream_usage=True 才拿得到
     writer = get_stream_writer()
     parts = []
     used_tokens = 0
@@ -339,7 +266,7 @@ def respond(state: GraphState) -> dict:
         base_url=MODEL_BASE_URL,
         api_key=MODEL_API_KEY,
         stream_usage=True,
-        timeout=MODEL_TIMEOUT,          # 同 client：流式最容易"挂住不回"，必须给超时
+        timeout=MODEL_TIMEOUT,          # 流式最容易挂住不回，超时必须给
         max_retries=MODEL_RETRIES,
     )
     start = time.perf_counter()
@@ -357,17 +284,11 @@ def respond(state: GraphState) -> dict:
 
 
 def _maybe_summarize(round_no: int, user_id: str, history: str, acc: dict) -> None:
-    """到轮次了就把"这段对话"压成一段摘要写库（摘要层，滚雪球）。
+    """到轮次就把这段对话压成摘要写库（滚雪球）。
 
-    怎么滚：先取出库里那条生效的旧摘要 → 连同这段新对话交给 LLM →
-    让它合并重写成一份最新的（旧说法被改口的以新为准）→ 用同一个 key 覆盖旧版。
-    **摘要永远只有一条生效、但内容覆盖全部历史**，这就是"滚雪球"。
-
-    触发时机：只在第 SUMMARY_EVERY_TURNS 的整数倍轮。round_no 是 0 基
-    （CLI/网页/跑批三个入口都是从 0 开始数）→ 第 5、10、15… 轮干活。
-
-    用量直接累加进 acc（和 decide/respond/reflect 同一本账），不返回值——
-    触发那轮的延迟/token 会明显高一截，这是真的，得让报告看得见。
+    取出生效的旧摘要连同新对话交 LLM 合并重写，同 key 覆盖，永远只有一条生效。
+    只在 SUMMARY_EVERY_TURNS 的整数倍轮触发（round_no 是 0 基，第 5、10、15… 轮）。
+    用量累加进 acc 不返回，触发那轮的延迟和 token 会明显高一截。
     """
     if (round_no + 1) % SUMMARY_EVERY_TURNS != 0:
         return
@@ -376,7 +297,7 @@ def _maybe_summarize(round_no: int, user_id: str, history: str, acc: dict) -> No
         old = find_active(session, user_id=user_id, key=SUMMARY_KEY)
     old_text = old.content_raw if old is not None else "（还没有备忘，这是第一次）"
 
-    # 用 replace 不用 format：正文里的花括号会被 format 当占位符（同 REFLECT_PROMPT 的坑）
+    # 用 replace 不用 format，正文里的花括号会被 format 当占位符
     filled_prompt = (SUMMARIZE_PROMPT
                      .replace("{old_summary}", old_text)
                      .replace("{dialogue}", history))
@@ -385,11 +306,11 @@ def _maybe_summarize(round_no: int, user_id: str, history: str, acc: dict) -> No
         model=MODEL_NAME, messages=[{"role": "system", "content": filled_prompt}])
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     used_tokens = resp.usage.total_tokens if resp.usage else 0
-    # 先记账再干别的：下面任何一条提前返回都不会漏掉这次的用量
+    # 先记账，下面任何提前返回都不会漏掉这次用量
     acc["llm_ms"] += elapsed_ms
     acc["llm_tokens"] += used_tokens
 
-    # 摘要是自由文本、没有 JSON 那种天然边界，只能削掉模型爱加的前缀/围栏
+    # 自由文本没有 JSON 那样的边界，只能削掉模型爱加的前缀和反引号
     text = (resp.choices[0].message.content or "").strip().strip("`").strip()
     for prefix in ("摘要：", "摘要:", "备忘：", "备忘:", "【摘要】", "【备忘】"):
         if text.startswith(prefix):
@@ -402,40 +323,34 @@ def _maybe_summarize(round_no: int, user_id: str, history: str, acc: dict) -> No
         new_mem = supersede(session, user_id=user_id, key=SUMMARY_KEY,
                             content_raw=text, kind="summary",
                             importance=SUMMARY_IMPORTANCE, source_turn=round_no)
-        # index_memory 必须在 with 里面：出了块 session 就关，mem.id 是过期属性，
-        # 一访问就 DetachedInstanceError（9/13 实跑踩到）。
-        index_memory(new_mem)      # 摘要也进向量库（它会作为一条记忆被检索到）
+        # index_memory 必须在 with 里：出了块 session 就关，mem.id
+        # 一访问就 DetachedInstanceError
+        index_memory(new_mem)      # 摘要也进向量库，它会被当作一条记忆检索到
 
 
-# reflect 节点：对话后抽取新记忆写入记忆库
 def reflect(state: GraphState) -> dict:
-    """反思节点：从本轮对话抽取值得记的事实，写进长期记忆。
+    """从本轮对话里抽值得长期记住的事实，写进记忆库。
 
-    流程：拼本轮对话 → REFLECT_PROMPT 让 LLM 抽事实（JSON 数组）→
-    逐条 supersede 写库（同 key 旧版自动沉底）+ index_memory 建向量。
-    用 supersede 不用 add_memory：玩家改口（换名字）时记忆永远是最新一版。
+    走 supersede 不走 add_memory——玩家改口时同 key 被新版本盖掉，只留最新一版。
     """
     skip_reflect = state.get("ablation", {}).get("reflection") is False
     facts = []
-    # 本轮 LLM 累计耗时/token：先垫上 decide/respond 那两份，reflect 那份在下面加。
-    # 必须写在 if 外面——关反思时块里那两行不执行，而它末尾要被 log_turn/return 读到。
+    # 先垫上 decide/respond 的累计，reflect 自己那份在下面加；不能放进 if，末尾要用
     acc = {"llm_ms": state.get("llm_ms", 0), "llm_tokens": state.get("llm_tokens", 0)}
     if not skip_reflect:
         dialogue = "玩家:" + state["user_message"] + "\n老陈:" + state.get("npc_reply", "")
-        # 用 replace 不用 format：REFLECT_PROMPT 里 JSON 示例的花括号会被 format
-        # 当成占位符（KeyError）——字面花括号与 format 天生冲突
+        # 用 replace 不用 format：prompt 里 JSON 示例的花括号会被当占位符
         filled_prompt = REFLECT_PROMPT.replace("{dialogue}", dialogue)
         messages = [{"role": "system", "content": filled_prompt}]
         start = time.perf_counter()
         resp = client.chat.completions.create(model=MODEL_NAME, messages=messages)
         elapsed_ms = int((time.perf_counter() - start) * 1000)
         used_tokens = resp.usage.total_tokens if resp.usage else 0
-        # 把 reflect 这次调用续进累计（decide/respond 已经各自加过自己那份）
+        # 续进累计，decide/respond 已经各自加过自己那份
         acc["llm_ms"] += elapsed_ms
         acc["llm_tokens"] += used_tokens
         text = (resp.choices[0].message.content or "").strip()
-        # 模型爱加前言后语（"好的，结果如下："）或代码围栏——只截 JSON 数组本体。
-        # 直接 json.loads 会失败，那整轮记忆就白丢了（9/12 实测出现 2 次）。
+        # 模型爱加"好的，结果如下："或代码围栏，只截 JSON 数组本体，否则解析必失败
         lo, hi = text.find("["), text.rfind("]")
         if lo != -1 and hi > lo:
             text = text[lo:hi + 1]
@@ -452,30 +367,25 @@ def reflect(state: GraphState) -> dict:
                                     source_turn=state.get("round_no", 0))
                 index_memory(new_mem)
 
-        # 摘要层：到轮次就把旧摘要 + 最近这段对话重压一遍（滚雪球）。
-        # 放在这不是随便挑的位置——它必须在 `if not skip_reflect` 里：
-        # 摘要是反思子系统的一部分，no_reflect 格要连它一起关，否则那一格
-        # 名字叫"没有反思"、实际还在干反思的活，消融实验就假了。
+        # 必须留在 if 里：摘要是反思的一部分，no_reflect 那格要连它一起关
         summary_input = (state.get("history", "")
                          + f"\n玩家：{state['user_message']}"
                          + f"\n老陈：{state.get('npc_reply', '')}")
         _maybe_summarize(state.get("round_no", 0), str(state["player_id"]),
                          summary_input, acc)
 
-    # 规则引擎：玩家的行为 → 信任值自动调整。
-    # 写死的规则表保证确定性——评测断言"说线索 trust 必 +2"可精确复现。
+    # 信任值走写死的规则表，才能让"说线索 trust 必 +2"这种断言精确复现
     delta, reason = judge_relationship_change(state["user_message"])
     if delta != 0:
         update_relationship(state["player_id"], delta, reason)
 
-    # 运行痕迹：把这轮发生了什么记进日志（评测的"眼睛"——只记录不改业务）
+    # 只记录，不改业务；评测报告全靠这张表
     log_turn(
         player_id=state["player_id"],
         turn=state.get("round_no", 0),
         user_message=state["user_message"],
         npc_reply=state.get("npc_reply", ""),
-        # 记**本轮调过的全部工具**（逗号分隔），不是最后一个——一轮内可能先记线索
-        # 再给信物（实测），只留最后一个会让"调过什么"失真。
+        # 记全部工具不是最后一个：一轮内可能先记线索再给信物，只留最后一个会失真
         tool_name=",".join(state.get("used_tools", [])) or None,
         facts=facts,
         trust_delta=delta,
@@ -489,12 +399,10 @@ def reflect(state: GraphState) -> dict:
 
 
 def route_after_decide(state: GraphState) -> str:
-    """decide 之后的路口交警：有工具且没超预算 → act；否则 → respond。
+    """decide 之后的路口：还有工具可用就去 act，否则去 respond。
 
-    turn < 3 是防死循环上限——LLM 最多查 3 次工具（prompt"回合预算"的代码落地）。
-    再挡一层"同一工具不重复"：LLM 把同一件事拆成两次调用（clue 措辞不同，
-    update_quest 的幂等挡不住）会让 stage 连涨两格——prompt 里写明了不许，
-    但模型不总听，按项目惯例由代码兜住。
+    turn < 3 是防死循环上限；另外挡一层同工具不重复——模型会把同一件事拆成两次
+    调用，update_quest 的幂等挡不住，stage 会连涨两格。
     """
     tc = state["tool_call"]
     if tc and state["turn"] < 3 and tc["name"] not in state.get("used_tools", []):
@@ -504,11 +412,10 @@ def route_after_decide(state: GraphState) -> str:
 
 
 def build_graph(use_checkpoint: bool = True):
-    """组装状态图：五节点 + 条件边 + ReAct 回环。
+    """组装状态图。act -> decide 那条回环边就是 ReAct。
 
-    act → decide 的回环边是 ReAct 核心：执行完工具带着结果再决策一轮。
-    use_checkpoint=False 给 SSE 流式用：SqliteSaver 不支持异步 astream，
-    而流式路径的 reflect 照常写 turn_log/memories，历史恢复不依赖 checkpoint。
+    use_checkpoint=False 给 SSE 用——SqliteSaver 不支持异步 astream，而流式那条路
+    的 reflect 照常写库，历史恢复不依赖 checkpoint。
     """
     graph = StateGraph(GraphState)
     graph.add_node("perceive", perceive)

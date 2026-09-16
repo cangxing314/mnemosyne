@@ -1,13 +1,10 @@
-"""世界状态读取。
+"""世界状态的读写。
 
-get_world_state()      —— 只读：把四张表组装成一个快照 dict。
-                         给 LLM 看的是干净的 dict 而不是 ORM 对象：
-                         ORM 对象挂着数据库连接（Session 关了会 DetachedInstanceError），
-                         也无法直接 JSON 序列化；dict 是纯数据，跨层传递安全。
-get_or_create_player() —— 写：按名字找玩家，找不到就新建，返回玩家 id。
-                         给"要反复复用同一个玩家"的场景用（CLI 的"旅行者"）。
-create_player()        —— 写：无条件新建玩家，返回 id。
-                         给"每次都要一个全新玩家"的场景用（Web 层每个浏览器会话）。
+get_world_state 返回 dict 不返回 ORM 对象——ORM 对象挂着 session，关了会
+DetachedInstanceError，也没法直接 JSON 序列化。
+
+建玩家两个函数分工不同：get_or_create_player 按名字找、找不到才建（CLI 的
+"旅行者"要跨会话复用同一条）；create_player 无条件新建（Web 每会话一份干净数据）。
 """
 
 from sqlalchemy import select
@@ -19,8 +16,8 @@ from app.world.models import InventoryItem, Player, Quest, Relationship, get_eng
 def get_world_state(player_id: int) -> dict:
     """组装某个玩家的世界状态快照。
 
-    态度记录用 scalar_one_or_none：unique 保证最多一行，可能还没有（None → 记 0）。
-    物品和任务用 scalars().all()：多行，取对象列表。
+    态度用 scalar_one_or_none（player_id unique，最多一行，可能还没有）；
+    物品和任务多行，用 scalars().all()。
     """
     with Session(get_engine()) as session:
         relationship = session.execute(
@@ -61,11 +58,7 @@ def get_world_state(player_id: int) -> dict:
 
 
 def get_or_create_player(name: str) -> int:
-    """按名字找玩家；找不到就新建并返回 id。
-
-    flush 不需要显式调：commit 前 add 的对象在 commit 时自动写入，
-    commit 后 refresh 从库里拿回自增 id。
-    """
+    """按名字找玩家，找不到就新建，返回 id。"""
     with Session(get_engine()) as session:
         player = session.execute(
             select(Player).where(Player.name == name)
@@ -84,12 +77,8 @@ def get_or_create_player(name: str) -> int:
 def create_player(name: str) -> int:
     """无条件新建一个玩家，返回 id。
 
-    和 get_or_create_player 的区别：那个是"按名字找，找不到才建"（CLI 的
-    "旅行者"要反复复用同一个玩家）；这个是"每次都要新的"——Web 层每个浏览器
-    会话都该拿到干净的记忆/态度/日志，所以不查重，直接建。
-
-    名字由调用方保证不重（见 api.py 的 _new_visitor_name）。name 列没有唯一
-    约束，重名不会报错，但两个会话会读到彼此的历史。
+    name 没有唯一约束，重名不报错、但两个会话会互读历史，名字得由调用方保证不重
+    （见 api.py 的 _new_visitor_name）。
     """
     with Session(get_engine()) as session:
         player = Player(name=name)
@@ -99,14 +88,11 @@ def create_player(name: str) -> int:
         return player.id
 
 
-# ══════════ 三个写操作（写工具的落点）══════════
-# 这三个函数是写工具的代码本体：Agent 通过它们真正改变世界状态。
-#   为什么返回 dict：给 LLM 读的结果要干净（和 get_world_state 同款理由）
+# 下面三个是写工具的代码本体，Agent 通过它们真正改动世界状态。
 def transfer_item(player_id:int,item_key:str,direction:str)->dict:
-    """物品在 NPC 和玩家之间流转（写工具之一）。
+    """物品在 NPC 和玩家之间流转。
 
-    direction 两值约定：give=NPC给玩家（holder=f"player:{id}"），
-    take=玩家给NPC（holder="npc"）。返回 dict 不给对象——给 LLM 读的结果要干净。
+    direction 两值：give = NPC 给玩家（holder 写成 player:{id}），take = 玩家给 NPC。
     """
     with Session(get_engine()) as session:
         item=session.execute(
@@ -115,26 +101,21 @@ def transfer_item(player_id:int,item_key:str,direction:str)->dict:
         if item is None:
             return {"ok": False, "error": "没有这件物品"}
         if direction == "give":
-            item.holder = f"player:{player_id}"  # NPC 给玩家
+            item.holder = f"player:{player_id}"  # give：NPC 给玩家
         elif direction == "take":
-            item.holder = "npc"  # 玩家给 NPC
+            item.holder = "npc"  # take：玩家给 NPC
         else:
             return {"ok": False, "error": "direction 只能是 give 或 take"}
         session.commit()
         return {"ok": True, "item_key": item.item_key,
                 "item_name": item.item_name, "holder": item.holder}
 def update_quest(clue:str)->dict:
-    """推进找阿福的任务阶段（写工具之二）。
+    """推进找阿福的任务。
 
-    stage 上限 2：0→1→2 由玩家线索推进；stage 3（正式委托给铜牌）是 NPC 的
-    主动行为，不由线索触发（何时正式委托由 NPC 自己决定）。
-    clues 用赋值式追加（JSON 列就地 append 不被 SQLAlchemy 追踪）。
-
-    线索一律入账，与 stage 是否到顶无关：clues 是"玩家给过哪些
-      线索"的账本，stage 满了之后玩家再给线索也要留下——旧版把两件事绑在
-      一个 if 里，stage 一到 2 就静默丢弃后续线索，账本从此不再增长。
-      改后 stage 本身仍只走 0→1→2，只是记录不再被上限掐断。
-      去重不变：同一条线索重复给，不重复入账（也不重复推进）。
+    stage 上限 2，由玩家线索推进；stage 3（正式委托、给铜牌）由 NPC 自己决定。
+    clues 是"玩家给过哪些线索"的账本，必须和 stage 分开记——stage 到顶后玩家再
+    给线索仍要入账，两条绑在一个 if 里会让 stage 一到 2 就静默丢线索。
+    同一条线索重复给不重复入账，也不重复推进 stage。
     """
     with Session(get_engine()) as session:
         quest=session.execute(
@@ -143,17 +124,17 @@ def update_quest(clue:str)->dict:
         if quest is None:
             return {"ok": False, "error": "任务不存在"}
         if clue not in quest.clues:
-            quest.clues = quest.clues + [clue]   # 拼出新列表再赋值——赋值能被追踪
+            quest.clues = quest.clues + [clue]   # 必须拼出新列表再赋值，JSON 列就地 append 不被追踪
             if quest.stage < 2:
                 quest.stage += 1
             session.commit()
         return {"ok": True, "stage": quest.stage, "title": quest.title, "clues": quest.clues}
 
 def update_relationship(player_id: int, delta: int, reason: str) -> dict:
-    """主动表态，调整信任值（写工具之三）。
-    trust 加 delta 后钳制在 [-10, 10]。玩家可能没有态度记录
-    （None）——懒创建：新建一行 trust=0 再调整（default=0 只兜字段值，兜不了
-    "没有行"）。reason 供可观测用（记录"为什么信任变了"），暂不落库。
+    """调整信任值。
+
+    trust 加 delta 后钳制在 [-10, 10]。玩家可能还没有态度记录，这里懒建一行
+    （default=0 只兜字段值、兜不住"行不存在"）。reason 供观测用，暂不落库。
     """
     with Session(get_engine()) as session:
         rel=session.execute(
