@@ -1,0 +1,163 @@
+"""回复结束与记忆保存的时序测试，不调用模型和真实数据库。"""
+
+import asyncio
+import os
+import unittest
+from collections import defaultdict
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import patch
+
+with patch("dotenv.load_dotenv", return_value=False), patch.dict(os.environ, {
+    "MNEMOSYNE_API_KEY": "test-key",
+    "MNEMOSYNE_BASE_URL": "https://example.invalid/v1",
+}):
+    with patch("app.agent.graph.build_graph"):
+        from app import api
+        from app.agent import graph
+
+
+class StreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.patches = ExitStack()
+        self.addCleanup(self.patches.close)
+        self.patches.enter_context(patch.dict(api.sessions, {}, clear=True))
+        self.patches.enter_context(patch.object(api, "session_locks", defaultdict(asyncio.Lock)))
+        self.patches.enter_context(patch.object(api, "active_turns", set()))
+        self.session = {"player_id": 1, "history": []}
+        api.sessions["a"] = self.session
+
+    async def test_reply_done_arrives_before_memory_save_finishes(self):
+        release = asyncio.Event()
+        class FakeGraph:
+            async def astream(self, *args, **kwargs):
+                yield {"token": "听见了。"}
+                yield {"reply_done": "听见了。"}
+                await release.wait()
+        queue = asyncio.Queue()
+        with patch.object(api, "graph_stream", FakeGraph()):
+            task = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="你好"), self.session, queue))
+            try:
+                self.assertIn("event: token", await asyncio.wait_for(queue.get(), 1))
+                self.assertIn("event: reply_done", await asyncio.wait_for(queue.get(), 1))
+                self.assertFalse(task.done())
+                self.assertEqual(api.history("a"), [{"who": "user", "text": "你好"}, {"who": "npc", "text": "听见了。"}])
+            finally:
+                release.set()
+                await task
+        self.assertEqual(await queue.get(), "data: [DONE]\n\n")
+
+    async def test_next_turn_waits_for_previous_memory_and_uses_latest_history(self):
+        release = asyncio.Event()
+        calls = []
+        class FakeGraph:
+            async def astream(self, state, **kwargs):
+                calls.append(state)
+                yield {"reply_done": "回应" + state["user_message"]}
+                if state["user_message"] == "第一句":
+                    await release.wait()
+        first, second = asyncio.Queue(), asyncio.Queue()
+        with patch.object(api, "graph_stream", FakeGraph()):
+            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第一句"), self.session, first))
+            await asyncio.wait_for(first.get(), 1)
+            two = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第二句"), self.session, second))
+            try:
+                self.assertIn("event: waiting", await asyncio.wait_for(second.get(), 1))
+                self.assertEqual(len(calls), 1)
+            finally:
+                release.set()
+                await asyncio.gather(one, two)
+        self.assertEqual(calls[1]["round_no"], 1)
+        self.assertIn("老陈：回应第一句", calls[1]["history"])
+
+    async def test_different_sessions_do_not_block_each_other(self):
+        release = asyncio.Event()
+        class FakeGraph:
+            async def astream(self, state, **kwargs):
+                yield {"reply_done": "听见了。"}
+                if state["player_id"] == 1:
+                    await release.wait()
+        other = {"player_id": 2, "history": []}
+        first, second = asyncio.Queue(), asyncio.Queue()
+        with patch.object(api, "graph_stream", FakeGraph()):
+            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第一句"), self.session, first))
+            await asyncio.wait_for(first.get(), 1)
+            try:
+                await asyncio.wait_for(api._run_stream_turn(api.ChatRequest(session_id="b", message="你好"), other, second), 1)
+                self.assertFalse(one.done())
+                self.assertIn("event: reply_done", await second.get())
+            finally:
+                release.set()
+                await one
+
+    async def test_closing_event_reader_does_not_cancel_memory_save(self):
+        release = asyncio.Event()
+        saved = asyncio.Event()
+        class FakeGraph:
+            async def astream(self, *args, **kwargs):
+                yield {"reply_done": "听见了。"}
+                await release.wait()
+                saved.set()
+        with patch.object(api, "graph_stream", FakeGraph()):
+            response = await api.chat_stream(api.ChatRequest(session_id="a", message="你好"))
+            iterator = response.body_iterator
+            try:
+                self.assertIn("reply_done", await asyncio.wait_for(anext(iterator), 1))
+                await iterator.aclose()
+                tasks = list(api.active_turns)
+                self.assertEqual(len(tasks), 1)
+                self.assertFalse(tasks[0].done())
+            finally:
+                release.set()
+                await asyncio.gather(*list(api.active_turns))
+        self.assertTrue(saved.is_set())
+
+    async def test_save_failure_keeps_completed_reply_and_reports_phase(self):
+        class FakeGraph:
+            async def astream(self, *args, **kwargs):
+                yield {"reply_done": "听见了。"}
+                raise RuntimeError("internal details")
+        queue = asyncio.Queue()
+        with patch.object(api, "graph_stream", FakeGraph()), self.assertLogs("app.api", level="ERROR"):
+            await api._run_stream_turn(api.ChatRequest(session_id="a", message="你好"), self.session, queue)
+        events = [queue.get_nowait() for _ in range(queue.qsize())]
+        self.assertIn('"phase": "saving"', events[1])
+        self.assertNotIn("internal details", events[1])
+        self.assertNotIn("data: [DONE]\n\n", events)
+        self.assertEqual(self.session["history"], ["玩家：你好", "老陈：听见了。"])
+
+    async def test_non_streaming_endpoint_obeys_the_same_session_order(self):
+        release = asyncio.Event()
+        class FakeGraph:
+            async def astream(self, *args, **kwargs):
+                yield {"reply_done": "上一句回应"}
+                await release.wait()
+        queue = asyncio.Queue()
+        with patch.object(api, "graph_stream", FakeGraph()), patch.object(api.graph, "invoke", return_value={"npc_reply": "下一句回应"}) as invoke:
+            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="上一句"), self.session, queue))
+            await asyncio.wait_for(queue.get(), 1)
+            two = asyncio.create_task(api.chat(api.ChatRequest(session_id="a", message="下一句")))
+            try:
+                await asyncio.sleep(0)
+                invoke.assert_not_called()
+            finally:
+                release.set()
+                await asyncio.gather(one, two)
+        self.assertIn("老陈：上一句回应", invoke.call_args.args[0]["history"])
+
+
+class RespondEventsTests(unittest.TestCase):
+    def test_respond_emits_completed_reply_with_usage(self):
+        events = []
+        chunks = [SimpleNamespace(content="听见了。", usage_metadata={"total_tokens": 2})]
+        with patch.object(graph, "build_context", return_value=""), \
+                patch.object(graph, "get_stream_writer", return_value=events.append), \
+                patch.object(graph, "ChatOpenAI") as model:
+            model.return_value.stream.return_value = chunks
+            result = graph.respond({"user_message": "你好", "llm_tokens": 3})
+        self.assertEqual(events, [{"token": "听见了。"}, {"reply_done": result["npc_reply"]}])
+        self.assertEqual(result["llm_tokens"], 5)
+
+
+if __name__ == "__main__":
+    unittest.main()

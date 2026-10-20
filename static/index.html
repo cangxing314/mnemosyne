@@ -1,174 +1,102 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>老陈铁匠铺</title>
-    <style>
-        /* 整个页面：暗色背景，内容居中 */
-        body { font-family: "Microsoft YaHei", sans-serif; background: #171310;
-               color: #f0e6d8; margin: 0; height: 100vh;
-               display: flex; flex-direction: column; align-items: center; }
-
-        /* 顶栏：标题 + 重置按钮 */
-        header { width: 1000px; max-width: 95vw; padding: 12px 4px;
-                 display: flex; justify-content: space-between; align-items: center; }
-        header .brand { color: #e8c07a; font-size: 17px; letter-spacing: 2px; }
-        header button { background: none; border: 1px solid #5a4632; color: #b09a7e;
-                        padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }
-
-        /* 主区域：左边立绘，右边对话 */
-        .stage { display: flex; gap: 14px; width: 1000px; max-width: 95vw;
-                 flex: 1; min-height: 0; padding-bottom: 14px; }
-        .portrait { width: 400px; flex: none; background: #1c1510;
-                    border: 1px solid #3a2e24; border-radius: 10px; overflow: hidden; }
-        .portrait img { width: 100%; height: 100%; object-fit: cover; display: block; }
-
-        /* 对话区：上消息列表，下输入框 */
-        .chat { flex: 1; display: flex; flex-direction: column; min-width: 0;
-                background: #241c15; border: 1px solid #3a2e24; border-radius: 10px;
-                overflow: hidden; }
-        .log { flex: 1; overflow-y: auto; padding: 14px 16px;
-               display: flex; flex-direction: column; gap: 10px; }
-
-        /* 三种消息：玩家靠右、老陈靠左、旁白居中灰字 */
-        .msg { max-width: 78%; padding: 9px 13px; border-radius: 10px;
-               font-size: 14px; line-height: 1.65; white-space: pre-wrap; }
-        .user { align-self: flex-end; background: #4a3a2a; }
-        .npc  { align-self: flex-start; background: #33281f; }
-        .narration { align-self: center; color: #8a7a66; font-style: italic;
-                     font-size: 13px; max-width: 90%; text-align: center; }
-        .error { align-self: center; color: #d96a5a; font-size: 13px; }
-
-        .input { display: flex; gap: 8px; padding: 10px 12px;
-                 border-top: 1px solid #3a2e24; }
-        .input input { flex: 1; border: 1px solid #3a2e24; border-radius: 6px;
-                       background: #1c1510; color: #f0e6d8; padding: 10px 12px;
-                       font-size: 14px; outline: none; }
-        .input button { border: none; border-radius: 6px; background: #8a5a2b;
-                        color: #fff; padding: 0 20px; cursor: pointer; font-size: 14px; }
-        .input button:disabled { opacity: .5; cursor: not-allowed; }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#151613">
+  <title>炉火之间 · 老陈铁匠铺</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%23151613'/%3E%3Cpath d='M8 16h25l-7 7H15l-7-7Zm9 7h8v5h4v3H13v-3h4Z' fill='%23d6a66d'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
 </head>
 <body>
+  <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="anvil" viewBox="0 0 24 24"><path d="M3 8h18l-5 5H8L3 8Zm7 5h5v5h3v2H7v-2h3Z"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="m5 12 14-7-5 14-3-6-6-1Zm6 1 8-8"/></symbol>
+    <symbol id="book" viewBox="0 0 24 24"><path d="M12 5v15M3 4c4-1 6 0 9 2 3-2 5-3 9-2v14c-4-1-6 0-9 2-3-2-5-3-9-2Z"/></symbol>
+    <symbol id="pin" viewBox="0 0 24 24"><path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="spark" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3Z"/></symbol>
+  </svg>
 
-<header>
-    <div class="brand">铁溪镇 · 老陈铁匠铺</div>
-    <button onclick="resetSession()">换个人进店</button>
-</header>
-
-<div class="stage">
-        <!-- 立绘：图片名 laochen.jpg（用别的格式就改这里的后缀） -->
-        <div class="portrait">
-            <img src="/img/laochen.jpg" alt="老陈" onerror="this.parentElement.style.display='none'">
-        </div>
-
-    <div class="chat">
-        <div class="log" id="log">
-            <div class="narration">（你睁开眼，躺在一座山洞里。洞壁刻满看不懂的符文，隐隐泛着微光，
-                身下像是一座废弃祭坛的残台。你什么也不记得——不知自己是谁，也不知这是何处。
-                你满心疑惑，朝洞口走去。远处山脚下有几点灯火，你循着光，一路走到了一座小镇。
-                街尾有家铁匠铺，炉火正旺。门口站着个中年男人，正一下一下地打铁。）</div>
-            <div class="msg npc">（老陈在打铁，头也没抬）生面孔。有事说事。</div>
-        </div>
-        <div class="input">
-            <input id="box" placeholder="说点什么……" autofocus>
-            <button id="sendBtn" onclick="send()">发送</button>
-        </div>
+  <header class="site-header">
+    <a class="brand" href="/" aria-label="老陈铁匠铺首页">
+      <span class="brand-mark"><svg><use href="#anvil"/></svg></span>
+      <span><span class="brand-name">炉火之间</span><span class="brand-sub">MNEMOSYNE · 有记忆的相遇</span></span>
+    </a>
+    <div class="header-location"><svg class="icon"><use href="#pin"/></svg>王国北境<span>/</span>铁溪镇<span>/</span><strong>老陈铁匠铺</strong></div>
+    <div class="header-actions">
+      <span class="connection" id="connection"><i></i><span id="connectionText">正在连接</span></span>
+      <button class="icon-button journal-toggle" id="journalToggle" aria-label="打开旅途手记" aria-expanded="false" aria-controls="journal"><svg class="icon"><use href="#book"/></svg></button>
+      <button class="quiet-button" id="resetBtn"><svg class="icon"><use href="#plus"/></svg><span>新的旅人</span></button>
     </div>
-</div>
+  </header>
 
-<script>
-/* 会话钥匙：第一次打开生成随机 id 存 localStorage，
-   每次请求都带着，后端按它分开存各会话的历史 */
-let sessionId = localStorage.getItem("laochen_session");
-if (!sessionId) {
-    sessionId = Math.random().toString(36).slice(2);
-    localStorage.setItem("laochen_session", sessionId);
-}
+  <main class="workspace">
+    <section class="scene" aria-label="老陈的铁匠铺">
+      <img class="portrait" src="/img/laochen.jpg" alt="炉火旁，铁匠老陈站在铺中" fetchpriority="high">
+      <div class="scene-shade"></div>
+      <div class="scene-top"><span class="chapter-mark">壹</span><span>初至铁溪<span class="scene-top-sub">THE BLACKSMITH'S FORGE</span></span></div>
+      <span class="scene-side">一炉火，一把锤，一段未完的故事。</span>
+      <div class="character">
+        <div class="character-kicker"><span></span>炉火正旺 · 铁匠在店</div>
+        <h1>陈铁山<span>老陈</span></h1>
+        <p class="character-role">52 岁 / 铁溪镇的铁匠</p>
+        <blockquote>“锤子底下，没废话。”</blockquote>
+        <div class="character-tags"><span>直来直去</span><span>手艺人</span><span>一口价</span></div>
+      </div>
+      <div class="scene-footer"><span>灰烬山脉之麓</span><span class="ember-dot"></span><span>铁溪镇 · 街尾</span></div>
+    </section>
 
-/* 换个人进店：换把新钥匙 = 新玩家，刷新页面 */
-function resetSession() {
-    localStorage.removeItem("laochen_session");
-    location.reload();
-}
+    <section class="chat-panel" aria-label="与老陈交谈">
+      <div class="chat-heading"><div><span class="eyebrow">ENCOUNTER 01</span><h2>炉火边的交谈<span class="small-dot"></span></h2></div><span class="turn-label">已交谈 <b id="turnCount">0</b> 轮</span></div>
+      <div class="chat-scroll" id="chatScroll">
+        <details class="prologue" id="prologue" open>
+          <summary><span class="chapter-line"></span>故事，从这里开始<span class="prologue-toggle">收起</span></summary>
+          <p>你从刻满符文的山洞醒来，忘了自己的名字，也忘了来路。循着山脚的灯火，你走进一座小镇。</p>
+          <p>街尾的铁匠铺里，炉火正旺。一个中年男人举起铁锤，火星落进渐暗的天色。</p>
+        </details>
+        <div class="conversation-divider"><span>你推开了铁匠铺的门</span></div>
+        <div id="log" class="messages" role="log" aria-label="对话记录" aria-relevant="additions" aria-live="off"></div>
+      </div>
+      <div class="composer-area">
+        <div class="request-status" id="requestStatus" role="status" aria-live="polite"><span class="status-ornament">✧</span><span id="requestText">炉火还暖着，想聊些什么？</span></div>
+        <div class="suggestions" id="suggestions" aria-label="开场话题">
+          <button data-prompt="这里是什么地方？">打听这里的来历<span>↗</span></button>
+          <button data-prompt="我叫林风，刚来到这儿。">先介绍一下自己<span>↗</span></button>
+          <button data-prompt="有什么需要我帮忙的吗？">问问能帮什么忙<span>↗</span></button>
+        </div>
+        <div class="notice" id="notice" role="alert" hidden><span id="noticeText"></span><button id="reconnectBtn" hidden>重新连接</button></div>
+        <form class="composer" id="chatForm">
+          <label class="sr-only" for="box">对老陈说的话</label>
+          <textarea id="box" rows="2" maxlength="2000" placeholder="对老陈说点什么……" disabled></textarea>
+          <div class="composer-bottom"><span class="keyboard-hint">Enter 发送<span>·</span>Shift + Enter 换行</span><span class="input-count" id="inputCount">0 / 2000</span><button class="send-button" id="sendBtn" type="submit" disabled><span>发送</span><svg class="icon"><use href="#arrow"/></svg></button></div>
+        </form>
+        <div class="composer-note"><span class="small-dot"></span>你说过的话，可能会被他记住。</div>
+      </div>
+    </section>
 
-const box = document.getElementById("box");
-const sendBtn = document.getElementById("sendBtn");
+    <aside class="journal" id="journal" aria-label="旅途手记">
+      <div class="journal-heading"><div><span class="eyebrow">YOUR JOURNEY</span><h2><svg class="icon"><use href="#book"/></svg>旅途手记</h2></div><button class="icon-button journal-close" id="journalClose" aria-label="关闭旅途手记"><svg class="icon"><use href="#close"/></svg></button></div>
+      <section class="journal-section relationship">
+        <div class="section-label"><span>你与老陈</span><span class="section-number">01</span></div>
+        <div class="relationship-main"><span id="relationshipName">初次见面</span><span class="trust-value" id="trustValue">0<span> / 10</span></span></div>
+        <div class="trust-track" id="trustTrack" role="meter" aria-label="老陈对你的信任" aria-valuemin="-10" aria-valuemax="10" aria-valuenow="0"><span id="trustBar"></span><i></i></div>
+        <p class="section-caption" id="trustCaption">交谈与行动，会慢慢改变他的态度。</p>
+      </section>
+      <section class="journal-section memory-section">
+        <div class="section-label"><span>他记住的事</span><span class="count-badge" id="memoryCount">0</span></div>
+        <div id="memoryList" class="memory-list"><div class="empty-note"><svg class="icon"><use href="#spark"/></svg><p>故事才刚刚开始</p><span>告诉他你的名字，<br>或留下一句约定。</span></div></div>
+        <p class="sync-note" id="syncNote">交谈结束后，手记会自动更新。</p>
+      </section>
+      <section class="journal-section possessions"><div class="section-label"><span>随身物品</span><span class="section-number">03</span></div><div id="itemList" class="item-list"><p class="section-caption">你两手空空地走进了店里。</p></div></section>
+      <div class="journal-footer"><span class="small-dot"></span>每一次相遇，都留下痕迹。<span class="footer-flourish">⌁</span></div>
+    </aside>
+  </main>
+  <footer class="page-footer"><span>MNEMOSYNE</span><span>炉火不熄，故事未完。</span><span>NPC · LONG-TERM MEMORY</span></footer>
+  <div class="journal-backdrop" id="journalBackdrop" hidden></div>
 
-/* 发消息（流式版）：画自己的气泡 → 请求 /chat/stream → 老陈的话逐字蹦出来 */
-async function send() {
-    const text = box.value.trim();
-    if (!text || sendBtn.disabled) return;
-    box.value = "";
-    addMsg("user", text);
-    box.disabled = sendBtn.disabled = true;      // 等待期间不许再发
-    try {
-        const resp = await fetch("/chat/stream", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ message: text, session_id: sessionId }),
-        });
-        if (!resp.ok) throw new Error("HTTP " + resp.status);
-
-        // 先建一个空的老陈气泡，后面逐块往里面填字（打字机效果）
-        const log = document.getElementById("log");
-        const div = document.createElement("div");
-        div.className = "msg npc";
-        log.appendChild(div);
-
-        // fetch 流式读：resp.body 是字节流，getReader() 一块一块读
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();       // 字节 → 文字
-        let buffer = "";                          // 攒半截的缓冲区
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;                      // 读完了
-            buffer += decoder.decode(value, { stream: true });
-            // SSE 分块：数据用 "data: xxx\n\n" 分隔——按空行切开
-            const chunks = buffer.split("\n\n");
-            buffer = chunks.pop();                // 最后半截留到下一轮
-            for (const chunk of chunks) {
-                if (chunk.startsWith("data: ")) {
-                    const token = chunk.slice(6); // 去掉 "data: " 前缀
-                    if (token === "[DONE]") continue;
-                    div.textContent += token;     // 往气泡里追加字
-                }
-            }
-            log.scrollTop = log.scrollHeight;     // 边蹦边滚到底
-        }
-    } catch (e) {
-        addMsg("error", "（后端没响应，检查 uvicorn 是不是还在跑）");
-    } finally {
-        box.disabled = sendBtn.disabled = false;
-        box.focus();
-    }
-}
-
-/* 往消息列表加一条，然后滚到底 */
-function addMsg(who, text) {
-    const log = document.getElementById("log");
-    const div = document.createElement("div");
-    div.className = "msg " + who;
-    div.textContent = text;
-    log.appendChild(div);
-    log.scrollTop = log.scrollHeight;
-}
-
-/* 回车直接发送 */
-box.addEventListener("keydown", e => {
-    if (e.key === "Enter") send();
-});
-
-/* 页面一打开就执行：把这个会话的旧对话拉回来画成气泡
-   （历史存在后端 turn_log 表里。会话钥匙→玩家的对应关系在后端进程内存里，
-     所以刷新页面不丢对话；但服务重启后旧对话不再显示——那时会当新客人接待） */
-async function loadHistory() {
-    const resp = await fetch("/history?session_id=" + sessionId);  // 问后端要旧对话
-    const data = await resp.json();                                // 转成 [{who, text}, ...]
-    for (const item of data) addMsg(item.who, item.text);          // 一条条画成气泡
-}
-loadHistory();
-</script>
+  <dialog id="resetDialog" class="reset-dialog" aria-labelledby="resetTitle"><div class="dialog-symbol"><svg class="icon"><use href="#anvil"/></svg></div><h2 id="resetTitle">另一位旅人，另一段故事</h2><p>老陈会把你当作第一次进店的生面孔。当前对话会保留在原会话中。</p><div class="dialog-actions"><button class="quiet-button" id="cancelReset">继续这段交谈</button><button class="send-button" id="confirmReset">以新的身份进店</button></div></dialog>
 </body>
 </html>

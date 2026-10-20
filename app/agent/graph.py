@@ -4,6 +4,7 @@ act -> decide 是 ReAct 回环，靠 turn 计数收口（见 route_after_decide�
 """
 import sqlite3
 import json
+import logging
 import os
 import re
 import time
@@ -11,7 +12,7 @@ from typing import TypedDict
 from langgraph.checkpoint.sqlite import SqliteSaver
 from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
-from openai import OpenAI
+from openai import OpenAI, OpenAIError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from langgraph.config import get_stream_writer
@@ -28,6 +29,8 @@ from app.world.models import get_engine
 from app.world.state import get_world_state, update_relationship
 
 load_dotenv(override=True)
+
+logger = logging.getLogger(__name__)
 
 
 MODEL_NAME = os.getenv("MNEMOSYNE_MODEL", "deepseek-flash")
@@ -278,7 +281,9 @@ def respond(state: GraphState) -> dict:
         if getattr(chunk, "usage_metadata", None):
             used_tokens = chunk.usage_metadata.get("total_tokens", 0)
     elapsed_ms = int((time.perf_counter() - start) * 1000)
-    return {"npc_reply": _strip_tool_text("".join(parts)),
+    reply = _strip_tool_text("".join(parts))
+    writer({"reply_done": reply})
+    return {"npc_reply": reply,
             "llm_ms": state.get("llm_ms", 0) + elapsed_ms,
             "llm_tokens": state.get("llm_tokens", 0) + used_tokens}
 
@@ -302,16 +307,22 @@ def _maybe_summarize(round_no: int, user_id: str, history: str, acc: dict) -> No
                      .replace("{old_summary}", old_text)
                      .replace("{dialogue}", history))
     start = time.perf_counter()
-    resp = client.chat.completions.create(
-        model=MODEL_NAME, messages=[{"role": "system", "content": filled_prompt}])
-    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL_NAME, messages=[{"role": "system", "content": filled_prompt}])
+    except OpenAIError as exc:
+        logger.warning("摘要请求失败，保留旧摘要（player=%s, round=%s, error=%s）",
+                       user_id, round_no, type(exc).__name__)
+        return
+    finally:
+        acc["llm_ms"] += int((time.perf_counter() - start) * 1000)
     used_tokens = resp.usage.total_tokens if resp.usage else 0
     # 先记账，下面任何提前返回都不会漏掉这次用量
-    acc["llm_ms"] += elapsed_ms
     acc["llm_tokens"] += used_tokens
 
     # 自由文本没有 JSON 那样的边界，只能削掉模型爱加的前缀和反引号
-    text = (resp.choices[0].message.content or "").strip().strip("`").strip()
+    text = (resp.choices[0].message.content or "") if resp.choices else ""
+    text = text.strip().strip("`").strip()
     for prefix in ("摘要：", "摘要:", "备忘：", "备忘:", "【摘要】", "【备忘】"):
         if text.startswith(prefix):
             text = text[len(prefix):].strip()
@@ -326,6 +337,36 @@ def _maybe_summarize(round_no: int, user_id: str, history: str, acc: dict) -> No
         # index_memory 必须在 with 里：出了块 session 就关，mem.id
         # 一访问就 DetachedInstanceError
         index_memory(new_mem)      # 摘要也进向量库，它会被当作一条记忆检索到
+
+
+def _parse_reflection_facts(text: str) -> list[dict[str, str]]:
+    """解析事实数组；单条格式错误只跳过该条。"""
+    try:
+        items = json.loads(text)
+    except json.JSONDecodeError:
+        # 兼容模型加的说明文字和代码围栏。
+        lo, hi = text.find("["), text.rfind("]")
+        if lo == -1 or hi <= lo:
+            raise
+        items = json.loads(text[lo:hi + 1])
+    if not isinstance(items, list):
+        raise ValueError("反思结果必须是 JSON 数组")
+
+    facts = []
+    fields = ("key", "kind", "content_raw")
+    kinds = ("episodic", "preference", "semantic", "commitment")
+    for i, item in enumerate(items):
+        if not isinstance(item, dict) or not all(
+            isinstance(item.get(field), str) and item[field].strip() for field in fields
+        ):
+            logger.warning("跳过第 %s 条反思事实：字段缺失或类型错误", i + 1)
+            continue
+        fact = {field: item[field].strip() for field in fields}
+        if fact["kind"] not in kinds or len(fact["key"]) > 128:
+            logger.warning("跳过第 %s 条反思事实：类型或主题键不合法", i + 1)
+            continue
+        facts.append(fact)
+    return facts
 
 
 def reflect(state: GraphState) -> dict:
@@ -343,23 +384,22 @@ def reflect(state: GraphState) -> dict:
         filled_prompt = REFLECT_PROMPT.replace("{dialogue}", dialogue)
         messages = [{"role": "system", "content": filled_prompt}]
         start = time.perf_counter()
-        resp = client.chat.completions.create(model=MODEL_NAME, messages=messages)
-        elapsed_ms = int((time.perf_counter() - start) * 1000)
-        used_tokens = resp.usage.total_tokens if resp.usage else 0
-        # 续进累计，decide/respond 已经各自加过自己那份
-        acc["llm_ms"] += elapsed_ms
-        acc["llm_tokens"] += used_tokens
-        text = (resp.choices[0].message.content or "").strip()
-        # 模型爱加"好的，结果如下："或代码围栏，只截 JSON 数组本体，否则解析必失败
-        lo, hi = text.find("["), text.rfind("]")
-        if lo != -1 and hi > lo:
-            text = text[lo:hi + 1]
-
         try:
-            facts = json.loads(text)
-        except json.JSONDecodeError:
-            print("reflect 抽取解析失败，跳过本轮（LLM 输出非 JSON）")
-            return acc
+            resp = client.chat.completions.create(model=MODEL_NAME, messages=messages)
+        except OpenAIError as exc:
+            logger.warning("反思请求失败，跳过事实抽取（player=%s, round=%s, error=%s）",
+                           state["player_id"], state.get("round_no", 0), type(exc).__name__)
+        else:
+            acc["llm_tokens"] += resp.usage.total_tokens if resp.usage else 0
+            text = (resp.choices[0].message.content or "") if resp.choices else ""
+            try:
+                facts = _parse_reflection_facts(text.strip())
+            except ValueError as exc:
+                logger.warning("反思结果无效，跳过事实抽取（player=%s, round=%s）：%s",
+                               state["player_id"], state.get("round_no", 0), exc)
+        finally:
+            acc["llm_ms"] += int((time.perf_counter() - start) * 1000)
+
         with Session(get_engine()) as session:
             for f in facts:
                 new_mem = supersede(session, user_id=str(state["player_id"]), key=f["key"],
