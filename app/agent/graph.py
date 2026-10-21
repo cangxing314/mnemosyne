@@ -113,6 +113,12 @@ def perceive(state: GraphState) -> dict:
         "memories_text": memories_text,
         "summary_text": summary_text,
         "lore_text": lore_text,
+        # checkpoint 只保留会话所需状态，本轮工具返回和用量必须从空值开始。
+        "tool_result": "",
+        "tool_call": None,
+        "npc_reply": "",
+        "llm_ms": 0,
+        "llm_tokens": 0,
     }
 
 

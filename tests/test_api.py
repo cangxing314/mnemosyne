@@ -184,3 +184,103 @@ class InterfaceTests(unittest.TestCase):
                 result = self.client.get(path)
                 self.assertEqual(result.status_code, 200)
                 self.assertIn(content_type, result.headers["content-type"])
+
+    def test_memory_edit_invalidates_summary_and_old_context_but_keeps_display_history(self):
+        api.sessions["a"] = {"player_id": 1, "history": ["玩家：我叫旧名字", "老陈：记住了"]}
+        with Session(self.engine) as session:
+            session.add_all([
+                Memory(id=100, user_id="1", key="name", kind="semantic", content_raw="旧名字"),
+                Memory(id=101, user_id="1", key="summary", kind="summary", content_raw="玩家叫旧名字"),
+                Memory(id=102, user_id="2", key="name", kind="semantic", content_raw="别人的名字"),
+            ])
+            session.commit()
+        self.assertEqual(len(self.client.get("/session/memories", params={"session_id": "a"}).json()), 1)
+        with patch("app.memory.controls._index_result", return_value="indexed"):
+            response = self.client.patch("/session/memories/100", json={"session_id": "a", "text": "新名字"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["summary_invalidated"], 1)
+        self.assertEqual(response.json()["version"], 2)
+        self.assertEqual(api.sessions["a"]["context_from"], 2)
+        self.assertEqual(len(self.client.get("/history", params={"session_id": "a"}).json()), 2)
+        with patch.object(api.graph, "invoke", return_value={"npc_reply": "嗯"}) as invoke:
+            self.client.post("/chat", json={"session_id": "a", "message": "我叫什么"})
+        self.assertEqual(invoke.call_args.args[0]["history"], "")
+        with Session(self.engine) as session:
+            self.assertFalse(session.get(Memory, 100).is_active)
+            self.assertFalse(session.get(Memory, 101).is_active)
+            self.assertTrue(session.get(Memory, 102).is_active)
+        stale = self.client.delete("/session/memories/100", params={"session_id": "a"})
+        other = self.client.delete("/session/memories/102", params={"session_id": "a"})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(other.status_code, 404)
+
+    def test_index_pending_is_explicit_and_retry_does_not_disable_or_reset_context(self):
+        api.sessions["a"] = {"player_id": 1, "history": ["玩家：旧话", "老陈：嗯"]}
+        with Session(self.engine) as session:
+            session.add(Memory(id=100, user_id="1", key="name", kind="semantic", content_raw="旧名字"))
+            session.commit()
+        with patch("app.memory.controls._index_result", return_value="pending"):
+            response = self.client.patch("/session/memories/100", json={"session_id": "a", "text": "新名字"})
+        self.assertEqual(response.json()["index_status"], "pending")
+        new_id = response.json()["id"]
+        api.sessions["a"]["context_from"] = 1
+        with patch("app.memory.controls._index_result", return_value="indexed"):
+            retried = self.client.post(f"/session/memories/{new_id}/reindex", json={"session_id": "a"})
+        self.assertEqual(retried.json()["index_status"], "indexed")
+        self.assertEqual(api.sessions["a"]["context_from"], 1)
+        with Session(self.engine) as session:
+            self.assertTrue(session.get(Memory, new_id).is_active)
+
+    def test_memory_change_obeys_busy_gate_without_resetting_context(self):
+        api.sessions["a"] = {"player_id": 1, "history": ["玩家：你好"]}
+        self.patches.enter_context(patch.object(api, "gate", RejectingGate(QueueFull("a"))))
+        response = self.client.delete("/session/memories/1", params={"session_id": "a"})
+        self.assertEqual(response.status_code, 429)
+        self.assertNotIn("context_from", api.sessions["a"])
+
+    def test_metrics_are_scoped_and_unknown_session_does_not_touch_database(self):
+        self.assertEqual(self.client.get("/session/metrics", params={"session_id": "new"}).json(), {"started": False})
+        self.db.assert_not_called()
+        api.sessions["a"] = {"player_id": 1, "history": []}
+        with Session(self.engine) as session:
+            session.add_all([
+                TurnLog(player_id=1, turn=0, user_message="私密", npc_reply="嗯", trust_delta=0, tokens=12),
+                TurnLog(player_id=2, turn=0, user_message="他人私密", npc_reply="嗯", trust_delta=0, tokens=999),
+            ])
+            session.commit()
+        for player_id in (1, 2):
+            run = api.new_run(f"secret-{player_id}", "stream", player_id=player_id)
+            run.finish("ok")
+            self.runs.add(run)
+        result = self.client.get("/session/metrics", params={"session_id": "a"}).json()
+        self.assertEqual(result["turns"]["tokens"]["total"], 12)
+        self.assertEqual(result["runs"]["record_count"], 1)
+        self.assertIsNone(result["runs"]["metrics"]["first_token_ms"]["p50"])
+        self.assertNotIn("私密", json.dumps(result, ensure_ascii=False))
+
+    def test_global_run_lookup_does_not_expose_session_credentials(self):
+        run = api.new_run("secret-session", "stream", player_id=1)
+        run.fail(RuntimeError("private detail"))
+        self.runs.add(run)
+        for payload in (self.client.get("/harness/runs").json()[0],
+                        self.client.get(f"/harness/runs/{run.run_id}").json()):
+            self.assertNotIn("session_id", payload)
+            self.assertNotIn("player_id", payload)
+            self.assertEqual(payload["error"], "RuntimeError")
+
+    def test_perceive_resets_previous_checkpoint_tool_context_and_usage(self):
+        from app.agent import graph as graph_module
+        state = {"player_id": 1, "user_message": "现在呢", "ablation": {"architecture": "naive"},
+                 "history": "", "tool_result": "旧的秘密事实", "llm_ms": 9000, "llm_tokens": 999}
+        world = {"trust": 0, "affection": 0, "quests": [], "inventory": []}
+        with patch.object(graph_module, "get_world_state", return_value=world), \
+                patch.object(graph_module, "search_lore", return_value=[]):
+            updated = graph_module.perceive(state)
+        context = graph_module.build_context({**state, **updated})
+        self.assertNotIn("旧的秘密事实", context)
+        self.assertEqual(updated["llm_ms"], 0)
+        self.assertEqual(updated["llm_tokens"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

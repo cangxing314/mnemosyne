@@ -16,6 +16,9 @@ from app.agent.graph import build_graph
 from app.agent.harness import (BUSY, CANCELLED, OK, QUEUE_TIMEOUT, QueueFull,
                                QueueTimeout, RunRegistry, TurnGate, new_run)
 from app.memory.models import Memory
+from app.memory.controls import (MemoryControlError, deactivate_memory, edit_memory,
+                                 list_memories, reindex_memory)
+from app.analytics import session_metrics
 from app.world.models import InventoryItem, Relationship, TurnLog, get_engine
 from app.world.state import create_player
 
@@ -46,6 +49,19 @@ class ChatRequest(BaseModel):
     session_id: str = "default"
 
 
+class MemoryEditRequest(BaseModel):
+    session_id: str
+    text: str
+
+
+class SessionRequest(BaseModel):
+    session_id: str
+
+
+def _history_context(s: dict) -> str:
+    return "\n".join(s["history"][s.get("context_from", 0):][-8:])
+
+
 def _new_visitor_name() -> str:
     """名字不重复，避免服务重启后把新会话认成旧玩家。"""
     return f"访客-{uuid4().hex[:8]}"
@@ -72,7 +88,7 @@ async def chat(req: ChatRequest):
                     "player_id": s["player_id"], "user_message": req.message,
                     "turn": 0, "round_no": len(s["history"]) // 2,
                     "ablation": {}, "used_tools": [],
-                    "history": "\n".join(s["history"][-8:]),
+                    "history": _history_context(s),
                 }, config={"configurable": {"thread_id": req.session_id},
                            "callbacks": [run.recorder]})
             except Exception as exc:
@@ -139,6 +155,62 @@ def session_state(session_id: str):
         }
 
 
+@app.get("/session/memories")
+def session_memories(session_id: str):
+    s = sessions.get(session_id)
+    return [] if s is None else list_memories(get_engine(), str(s["player_id"]))
+
+
+async def _change_memory(session_id: str, memory_id: int, text: str | None, *, reindex: bool = False):
+    s = sessions.get(session_id)
+    if s is None:
+        raise HTTPException(404, detail={"code": "not_found", "message": "这段交谈不存在。"})
+    try:
+        async with gate.slot(session_id):
+            if reindex:
+                result = await run_in_threadpool(
+                    reindex_memory, get_engine(), str(s["player_id"]), memory_id)
+            elif text is None:
+                result = await run_in_threadpool(
+                    deactivate_memory, get_engine(), str(s["player_id"]), memory_id)
+            else:
+                result = await run_in_threadpool(
+                    edit_memory, get_engine(), str(s["player_id"]), memory_id, text)
+            # 展示历史保留，但旧原话不再进入下一轮短期上下文或摘要。
+            if not reindex:
+                s["context_from"] = len(s["history"])
+            return result
+    except MemoryControlError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+    except QueueFull as exc:
+        raise HTTPException(429, detail={"code": "busy", "message": BUSY_MESSAGE}) from exc
+    except QueueTimeout as exc:
+        raise HTTPException(503, detail={"code": "queue_timeout", "message": TIMEOUT_MESSAGE}) from exc
+
+
+@app.patch("/session/memories/{memory_id}")
+async def change_memory(memory_id: int, req: MemoryEditRequest):
+    return await _change_memory(req.session_id, memory_id, req.text)
+
+
+@app.delete("/session/memories/{memory_id}")
+async def disable_memory(memory_id: int, session_id: str):
+    return await _change_memory(session_id, memory_id, None)
+
+
+@app.post("/session/memories/{memory_id}/reindex")
+async def retry_memory_index(memory_id: int, req: SessionRequest):
+    return await _change_memory(req.session_id, memory_id, None, reindex=True)
+
+
+@app.get("/session/metrics")
+def metrics(session_id: str):
+    s = sessions.get(session_id)
+    if s is None:
+        return {"started": False}
+    return {"started": True, **session_metrics(get_engine(), s["player_id"], runs.recent(200))}
+
+
 @app.get("/harness/runs")
 def harness_runs(limit: int = 20):
     """最近若干轮的运行记录，按时间倒序；只含耗时和状态，不含对话原文。"""
@@ -177,7 +249,7 @@ async def _produce_turn(req: ChatRequest, s: dict, queue: asyncio.Queue, run) ->
         async for event in graph_stream.astream(
             {"player_id": s["player_id"], "user_message": req.message, "ablation": {},
              "turn": 0, "round_no": len(s["history"]) // 2, "used_tools": [],
-             "history": "\n".join(s["history"][-8:])},
+             "history": _history_context(s)},
             stream_mode="custom",
             config={"callbacks": [run.recorder]},
         ):

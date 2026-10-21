@@ -27,6 +27,7 @@
     </a>
     <div class="header-location"><svg class="icon"><use href="#pin"/></svg>王国北境<span>/</span>铁溪镇<span>/</span><strong>老陈铁匠铺</strong></div>
     <div class="header-actions">
+      <button class="quiet-button" id="metricsBtn">交谈统计</button>
       <span class="connection" id="connection"><i></i><span id="connectionText">正在连接</span></span>
       <button class="icon-button journal-toggle" id="journalToggle" aria-label="打开旅途手记" aria-expanded="false" aria-controls="journal"><svg class="icon"><use href="#book"/></svg></button>
       <button class="quiet-button" id="resetBtn"><svg class="icon"><use href="#plus"/></svg><span>新的旅人</span></button>
@@ -87,6 +88,7 @@
       </section>
       <section class="journal-section memory-section">
         <div class="section-label"><span>他记住的事</span><span class="count-badge" id="memoryCount">0</span></div>
+        <button class="quiet-button memory-manage" id="manageMemoryBtn">查看与修正</button>
         <div id="memoryList" class="memory-list"><div class="empty-note"><svg class="icon"><use href="#spark"/></svg><p>故事才刚刚开始</p><span>告诉他你的名字，<br>或留下一句约定。</span></div></div>
         <p class="sync-note" id="syncNote">交谈结束后，手记会自动更新。</p>
       </section>
@@ -98,5 +100,24 @@
   <div class="journal-backdrop" id="journalBackdrop" hidden></div>
 
   <dialog id="resetDialog" class="reset-dialog" aria-labelledby="resetTitle"><div class="dialog-symbol"><svg class="icon"><use href="#anvil"/></svg></div><h2 id="resetTitle">另一位旅人，另一段故事</h2><p>老陈会把你当作第一次进店的生面孔。当前对话会保留在原会话中。</p><div class="dialog-actions"><button class="quiet-button" id="cancelReset">继续这段交谈</button><button class="send-button" id="confirmReset">以新的身份进店</button></div></dialog>
+  <dialog id="memoryDialog" class="work-dialog" aria-labelledby="memoryTitle">
+    <div class="work-dialog-heading"><div><span class="eyebrow">MEMORY</span><h2 id="memoryTitle">让记忆更准确</h2></div><button class="icon-button" id="closeMemoryBtn" aria-label="关闭记忆管理">×</button></div>
+    <p class="work-caption">修正或停用他记住的事实。操作后会重置后续对话的短期上下文，原聊天记录仍会保留；停用不等于删除历史。</p>
+    <p class="work-status" id="memoryStatus" role="status" aria-live="polite"></p>
+    <div id="managedMemories" class="managed-memories"></div>
+    <form id="memoryEditForm" class="memory-edit-form" hidden>
+      <label for="memoryText">修正后的事实</label><textarea id="memoryText" maxlength="2000" rows="3" required></textarea>
+      <div class="dialog-actions"><button type="button" class="quiet-button" id="cancelMemoryEdit">取消</button><button type="submit" class="send-button" id="saveMemoryBtn">保存修正</button></div>
+    </form>
+    <div class="memory-disable-confirm" id="memoryDisableConfirm" hidden><p>停用后不再将这条事实作为有效记忆。原对话和历史版本仍会保留。</p><div class="dialog-actions"><button class="quiet-button" id="cancelMemoryDisable">取消</button><button class="send-button" id="confirmMemoryDisable">停用这条记忆</button></div></div>
+    <p class="work-caption">交谈和记忆保存进行中时，请先等本轮结束再修改。事实修正不调用聊天模型，向量更新可能调用一次 embedding。</p>
+  </dialog>
+  <dialog id="metricsDialog" class="work-dialog metrics-dialog" aria-labelledby="metricsTitle">
+    <div class="work-dialog-heading"><div><span class="eyebrow">THIS CONVERSATION</span><h2 id="metricsTitle">交谈统计</h2></div><button class="icon-button" id="closeMetricsBtn" aria-label="关闭交谈统计">×</button></div>
+    <p class="work-caption">当前旅人的记录。耗时由服务端采集，不代表浏览器实际显示时间；没有记录的指标显示为“暂无”。</p>
+    <p class="work-status" id="metricsStatus" role="status" aria-live="polite"></p>
+    <div id="metricsContent"></div>
+    <div class="dialog-actions"><button class="quiet-button" id="refreshMetricsBtn">刷新统计</button></div>
+  </dialog>
 </body>
 </html>

@@ -63,20 +63,30 @@ def list_active(session: Session, user_id: str) -> list[Memory]:
 
 def supersede(session: Session, *, user_id: str, key: str,
               content_raw: str, kind: str = "episodic",
-              importance: int = 5, source_turn: int = 0) -> Memory:
+              importance: int = 5, source_turn: int = 0,
+              entities: list[str] | None = None) -> Memory:
     """插入同 key 的新事实，旧那条自动沉底。
 
     新建时 version 取默认 1，只有发生覆盖才改成旧版 +1。
     """
-    old = find_active(session, user_id=user_id, key=key)
-    new = add_memory(session, user_id=user_id, kind=kind, key=key,
-                     content_raw=content_raw, importance=importance,
-                     source_turn=source_turn)
-    if old is not None:
-        old.is_active = False
-        old.superseded_by = new.id
-        new.version = old.version + 1
-    session.commit()
+    try:
+        old = find_active(session, user_id=user_id, key=key)
+        new = Memory(
+            user_id=user_id, kind=kind, key=key, content_raw=content_raw,
+            importance=importance, source_turn=source_turn,
+            entities=list(entities) if entities is not None else [],
+            version=old.version + 1 if old is not None else 1,
+        )
+        session.add(new)
+        # flush 取得新 id，但不提交；新版本和旧版本失效必须一起生效。
+        session.flush()
+        if old is not None:
+            old.is_active = False
+            old.superseded_by = new.id
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
     return new
 
 
