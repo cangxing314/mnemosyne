@@ -8,6 +8,7 @@
 > - **27 场景 × 5 桶自动化评测**：记忆 / 多轮一致 / 工具调用 / 目标推进 / 人设，每场景重复 3 次
 > - **消融实验定位关键模块**：5 个配置逐个拨开关，300 runs 锁定"反思抽取"是长期记忆的必要条件（关掉后 A 桶 89% → 50%）
 > - **跨 3 家厂商复跑**：243 runs，总通过率 93.8%–96.3%，差 2.5 个百分点 —— 记忆机制不绑模型
+> - **每轮带 run_id 的运行记录**：节点耗时、失败阶段、排队上限都可查，失败的轮次也留底
 > - **LLM 判官经人校准**：54 条人工盲标，判官与标注完全一致
 >
 > [快速开始](#快速开始) ｜ [评测结果](#评测结果)
@@ -21,6 +22,7 @@
 ## 与常见方案的区别
 
 - **每轮走完整链路**。老陈的每轮回复要经过「查记忆 → 查世界状态 → 决定调不调工具 → 执行工具 → 组织语言 → 反思写库」六个环节。
+- **跑起来之后是可查的**。每轮一个 `run_id`，节点耗时、失败阶段都能翻；排队有上限，不会把进程堆死。
 - **记忆是会变的**。你改名，旧名字自动失效；你三天不来，记忆按时间衰减降权。这是"人的记忆"，不是"文档检索"。
 - **只做一件事**——一个有记忆的 NPC，做到能被评测。
 
@@ -33,7 +35,12 @@ flowchart TB
     UI["浏览器前端<br/>立绘 + 对话气泡 + SSE 逐字渲染"]
 
     subgraph API["FastAPI · app/api.py"]
-        EP["/chat · /chat/stream · /history"]
+        EP["/chat · /chat/stream · /history<br/>/session/state · /harness/runs"]
+    end
+
+    subgraph HARNESS["运行 harness · app/agent/harness.py"]
+        H["TurnGate + RunRecorder<br/>run_id / 节点耗时 / 结局"]
+        REG[("RunRegistry<br/>最近 200 轮 + runs.jsonl")]
     end
 
     subgraph LG["LangGraph 状态机 · app/agent/graph.py"]
@@ -61,7 +68,9 @@ flowchart TB
     end
 
     UI -->|POST| EP
-    EP --> P
+    EP --> H
+    H --> P
+    H -.写入.-> REG
     P -.检索.-> VEC
     P -.读状态.-> DB
     D -.-> BRAIN
@@ -80,6 +89,8 @@ flowchart TB
 - **对话**（`UI → API → LangGraph → 记忆层`）：每轮现查记忆和世界状态，不靠缓存。
 - **记忆写入**（`reflect → 记忆表 + 向量库`）：对话结束后异步抽取事实落库，下轮即可检索到。
 - **评测**（`eval_runner → 状态机 + Judge`）：直接驱动同一套图跑场景，判据能写断言的绝不交模型。
+
+这三条线之外还有一层 **harness**（`app/agent/harness.py`）：它不参与业务判断，只管准入和记录——每轮发一个 `run_id`、记下经过的节点和耗时、把失败分成"台词没出来"和"台词出来了但记忆没写进去"，并给排队定上限。
 
 ---
 
@@ -125,6 +136,28 @@ START → perceive → decide ──要调工具──▶ act ──结果回灌
 
 两类判法刻意混用：能写成断言的（DB 状态、正则）绝不交给 LLM 判——**客观锚优先**。27 个场景里 **17 个是程序断言、10 个交给 Judge**（`qwen-plus`，temperature=0），其中 9 条做过 54 份人工盲标的 Cohen's κ 校准（E7 是后加的，未纳入盲标）。
 
+### 运行时 harness
+
+一轮请求真正难查的不是"模型答得好不好"，是"这一轮走到哪、卡在哪"。harness 包在状态图外面，业务节点没有为它改一行：
+
+| 要回答的问题 | 做法 |
+|---|---|
+| 经过了哪些节点、各花多久 | 每轮生成 `run_id`，用 LangGraph 的 callbacks 记节点与工具的起止；`respond` 跑完但 `reflect` 挂了，能直接看出断在哪 |
+| 是"没回话"还是"回了没记住" | 结局分 `ok` / `reply_failed` / `save_failed` / `busy` / `queue_timeout`（进程被停时记 `cancelled`），接口和前端按这个提示 |
+| 会不会被并发挤爆 | 同会话串行、全局并发默认 4；同一会话最多 2 轮在飞，等超过 30 秒直接拒 |
+| 失败了要不要重跑 | **不重跑整轮**。模型调用失败由节点内的客户端重试（`MNEMOSYNE_RETRIES`）；整轮重来会让 `act` 给过的物品、`reflect` 调过的信任值再算一次 |
+
+被拒时 `/chat` 回 429（排队满）或 503（等超时）；流式那路在 SSE 里回 `error` 事件，带 `phase` 和 `run_id`，前端据此提示"排队中"或"这一轮没说完"。
+
+记录只存节点名、耗时、状态和 error 类型，**不存对话原文**：
+
+```bash
+curl -s "http://127.0.0.1:8000/harness/runs?limit=5"     # 最近几轮
+curl -s "http://127.0.0.1:8000/harness/runs/<run_id>"    # 单轮明细
+```
+
+> 进程内保留最近 200 轮，同时追加到 `data/runs.jsonl`（`MNEMOSYNE_RUN_LOG` 改路径，置空则只留内存）。
+
 ---
 
 ## 快速开始
@@ -166,7 +199,13 @@ cp .env.example .env
 | `MNEMOSYNE_BASE_URL` | 可选 | `https://api.deepseek.com` | 大脑接口地址 |
 | `MNEMOSYNE_API_KEY` | 可选 | 取 `DEEPSEEK_API_KEY` | 换端点时单独指定 key |
 | `MNEMOSYNE_TIMEOUT` | 可选 | `120` | 单次请求读超时（秒） |
-| `MNEMOSYNE_RETRIES` | 可选 | `2` | 请求失败自动重试次数 |
+| `MNEMOSYNE_RETRIES` | 可选 | `2` | 请求失败自动重试次数（只重试单次调用，不重跑整轮） |
+| `MNEMOSYNE_MAX_CONCURRENCY` | 可选 | `4` | 全局同时执行的轮次上限 |
+| `MNEMOSYNE_SESSION_QUEUE` | 可选 | `2` | 同一会话最多几轮在飞（含排队） |
+| `MNEMOSYNE_QUEUE_TIMEOUT` | 可选 | `30` | 等排队的最长秒数，超时回 503 |
+| `MNEMOSYNE_RUNS_KEPT` | 可选 | `200` | 进程内保留多少轮运行记录 |
+| `MNEMOSYNE_RUN_LOG` | 可选 | `data/runs.jsonl` | 运行记录追加文件；置空则只留内存 |
+| `MNEMOSYNE_HARNESS_API` | 可选 | `1` | 设为 `0` 关闭 `/harness/runs` 接口 |
 | `MNEMOSYNE_DB` | 可选 | `data/world.db` | SQLite 存档路径 |
 | `MNEMOSYNE_HOST` | 可选 | `127.0.0.1` | 服务监听地址（容器里由 compose 设 `0.0.0.0`） |
 | `PORT` | 可选 | `8000` | 服务监听端口 |
@@ -215,6 +254,7 @@ http://127.0.0.1:8000
 | 跑全量评测（27 场景 × 3 次） | `.venv/Scripts/python.exe scripts/eval_runner.py` |
 | 换别家模型当大脑 | 设 `MNEMOSYNE_MODEL` / `MNEMOSYNE_BASE_URL` / `MNEMOSYNE_API_KEY` 后重启 |
 | 容器方式跑 | `docker compose up -d --build` |
+| 看最近几轮运行记录 | `curl -s "http://127.0.0.1:8000/harness/runs?limit=5"` |
 | 用 make（可选，需自行安装 make） | `make dev` / `make cli` / `make eval` |
 
 > 上表命令统一写 Windows 形式；**macOS / Linux 把 `.venv/Scripts/python.exe` 换成 `.venv/bin/python`** 即可（`make` 命令本身跨平台）。
@@ -312,6 +352,7 @@ mnemosyne/
 ├── app/
 │   ├── agent/
 │   │   ├── graph.py         # 状态图：五节点 + ReAct 回环（核心）
+│   │   ├── harness.py       # 运行 harness：run_id / 节点耗时 / 排队闸门 / 失败分类
 │   │   ├── prompts.py       # 人设 prompt 三段式 + 反思/摘要 prompt
 │   │   ├── tools.py         # 6 个工具（查世界/查 lore/查记忆/给物品/推进任务/调信任）
 │   │   ├── rules.py         # 规则引擎：玩家行为 → 信任值变化（确定性，可复现）
@@ -322,7 +363,7 @@ mnemosyne/
 │   │   └── vectorstore.py   # Chroma 向量检索（记忆 + lore）
 │   ├── world/               # 世界状态：玩家 / 物品 / 任务 / 关系 / 种子数据
 │   ├── persona/lore.py      # 28 条世界观设定
-│   └── api.py               # FastAPI：/chat、/chat/stream（SSE）、/history
+│   └── api.py               # FastAPI：对话、会话状态、运行记录
 ├── scripts/
 │   ├── bootstrap.py         # 初始化 + 起服务（幂等）
 │   ├── eval_runner.py       # 评测跑批：27 场景 × N 次 × 消融矩阵
@@ -331,7 +372,11 @@ mnemosyne/
 │   ├── kappa_sample.py      # 抽样生成人工盲标表
 │   ├── kappa_calc.py        # 算 Cohen's κ
 │   └── test_memory.py       # 记忆层单测：10 个断言场景（不调模型）
-├── static/index.html        # 前端：流式打字机 + 立绘
+├── static/
+│   ├── index.html           # 页面结构：立绘、对话区、旅途手记
+│   ├── app.js               # SSE 解析、手记同步、排队与失败提示
+│   └── style.css            # 样式
+├── tests/                   # 离线测试：接口 / 流式 / 反思 / harness / 前端
 ├── assets/screenshot.png    # README 用的实跑截图
 ├── main.py                  # CLI 入口
 ├── Makefile                 # 常用命令（可选）
@@ -352,6 +397,7 @@ mnemosyne/
 | Web | FastAPI + SSE 流式 |
 | 大脑模型 | 默认 `deepseek-flash`，可用环境变量换任意 OpenAI 兼容端点 |
 | 评测 | 自建跑批器 + LLM Judge + Cohen's κ 校准 |
+| 运行控制 | 自建 harness：LangGraph callbacks 记节点耗时 + asyncio 排队闸门 |
 | 部署 | Docker + docker compose |
 
 ---
@@ -383,13 +429,20 @@ mnemosyne/
 
 ### 单元测试（不花钱、不调模型）
 
-记忆层是纯逻辑（写入 / 覆盖沉底 / 版本链 / key 隔离 / 玩家隔离 / 检索过滤），这部分有 10 个断言场景可以直接跑：
+接口、流式时序、反思解析、运行 harness 和前端脚本都有离线用例，模型和网络全部 mock 掉：
+
+```bash
+.venv/Scripts/python.exe -m unittest discover -s tests   # 50 个 Python 用例，约 1 秒
+node tests/test_frontend.cjs                             # 3 个前端用例（Node 20+）
+```
+
+记忆层另有 10 个断言场景（写入 / 覆盖沉底 / 版本链 / key 隔离 / 玩家隔离 / 检索过滤）：
 
 ```bash
 .venv/Scripts/python.exe scripts/test_memory.py   # 全部通过打印 10/10 PASS
 ```
 
-> 它只读写本地 SQLite，**不占额度**（`test_10` 会过一次 embedding，成本可忽略）。27 个评测场景属于集成测试，要走真模型，见上面两条命令。
+> 以上都不占模型额度（`test_10` 会过一次 embedding，成本可忽略）。27 个评测场景属于集成测试，要走真模型，见上面两条命令。
 
 ### 跑一次多少钱
 
@@ -411,7 +464,7 @@ mnemosyne/
 
 ## 关于这个项目
 
-个人项目。目标是把一个 AI Agent 做到"可评测"的程度：有客观判据、有消融对照、有跨模型验证，也有明确记录的局限。
+个人项目。目标是把一个 AI Agent 做到"可评测"的程度：有客观判据、有消融对照、有跨模型验证，也有明确记录的局限。运行层补了一层轻量 harness：每轮可追、失败可分、排队有上限，整轮不重试。
 
 实现细节的讨论走 Issue。
 

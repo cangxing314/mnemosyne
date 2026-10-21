@@ -1,10 +1,10 @@
 import asyncio
 import json
 import logging
-from collections import defaultdict
+import os
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -13,6 +13,8 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.agent.graph import build_graph
+from app.agent.harness import (BUSY, CANCELLED, OK, QUEUE_TIMEOUT, QueueFull,
+                               QueueTimeout, RunRegistry, TurnGate, new_run)
 from app.memory.models import Memory
 from app.world.models import InventoryItem, Relationship, TurnLog, get_engine
 from app.world.state import create_player
@@ -20,7 +22,6 @@ from app.world.state import create_player
 
 # 会话映射仍保存在进程内，服务重启后会创建新的玩家。
 sessions: dict[str, dict] = {}
-session_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 active_turns: set[asyncio.Task] = set()
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,15 @@ app.mount("/img", StaticFiles(directory="static/img"), name="img")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 graph = build_graph()
 graph_stream = build_graph(use_checkpoint=False)
+
+# 同会话串行、全局并发封顶；排队超限或等太久直接拒，不重跑整轮
+gate = TurnGate.from_env()
+runs = RunRegistry.from_env()
+# 运行记录接口带 session/player 标识，默认开，部署时可关掉
+HARNESS_API = os.getenv("MNEMOSYNE_HARNESS_API", "1") != "0"
+
+BUSY_MESSAGE = "前面还有一轮没说完，等它结束再来。"
+TIMEOUT_MESSAGE = "排队太久了，歇一会儿再来。"
 
 
 class ChatRequest(BaseModel):
@@ -50,17 +60,49 @@ def _get_session(session_id: str) -> dict:
 
 @app.post("/chat")
 async def chat(req: ChatRequest):
-    async with session_locks[req.session_id]:
-        s = _get_session(req.session_id)
-        result = await run_in_threadpool(graph.invoke, {
-            "player_id": s["player_id"], "user_message": req.message,
-            "turn": 0, "round_no": len(s["history"]) // 2,
-            "ablation": {}, "used_tools": [],
-            "history": "\n".join(s["history"][-8:]),
-        }, config={"configurable": {"thread_id": req.session_id}})
-        reply = result.get("npc_reply", "")
-        s["history"].extend([f"玩家：{req.message}", f"老陈：{reply}"])
-        return {"reply": reply}
+    current = sessions.get(req.session_id)
+    run = new_run(req.session_id, "chat", player_id=current["player_id"] if current else None)
+    try:
+        async with gate.slot(req.session_id) as slot:
+            run.queue_ms = slot.waited_ms
+            s = _get_session(req.session_id)
+            run.player_id = s["player_id"]
+            try:
+                result = await run_in_threadpool(graph.invoke, {
+                    "player_id": s["player_id"], "user_message": req.message,
+                    "turn": 0, "round_no": len(s["history"]) // 2,
+                    "ablation": {}, "used_tools": [],
+                    "history": "\n".join(s["history"][-8:]),
+                }, config={"configurable": {"thread_id": req.session_id},
+                           "callbacks": [run.recorder]})
+            except Exception as exc:
+                run.fail(exc)
+                logger.exception("交谈失败（run=%s, player=%s）", run.run_id, s["player_id"])
+                raise HTTPException(502, detail={
+                    "code": run.status, "run_id": run.run_id,
+                    "message": "本轮没有说完，换一句再试。",
+                }) from exc
+
+            reply = result.get("npc_reply", "")
+            run.mark_reply(reply)
+            run.finish(OK)
+            s["history"].extend([f"玩家：{req.message}", f"老陈：{reply}"])
+            return {"reply": reply, "run_id": run.run_id}
+    except QueueFull:
+        run.finish(BUSY)
+        raise HTTPException(429, detail={
+            "code": BUSY, "run_id": run.run_id, "message": BUSY_MESSAGE,
+        })
+    except QueueTimeout:
+        run.finish(QUEUE_TIMEOUT)
+        raise HTTPException(503, detail={
+            "code": QUEUE_TIMEOUT, "run_id": run.run_id, "message": TIMEOUT_MESSAGE,
+        })
+    except asyncio.CancelledError:
+        run.finish(CANCELLED)
+        raise
+    finally:
+        runs.add(run)
 
 
 @app.get("/history")
@@ -97,11 +139,38 @@ def session_state(session_id: str):
         }
 
 
+@app.get("/harness/runs")
+def harness_runs(limit: int = 20):
+    """最近若干轮的运行记录，按时间倒序；只含耗时和状态，不含对话原文。"""
+    if not HARNESS_API:
+        raise HTTPException(404, detail={"code": "disabled"})
+    return [_public_run(record) for record in runs.recent(limit)]
+
+
+def _public_run(record: dict) -> dict:
+    # session_id 是当前本地演示的会话凭证，不能由全局运行列表公开。
+    payload = {key: value for key, value in record.items() if key not in ("session_id", "player_id")}
+    if payload.get("error"):
+        payload["error"] = payload["error"].split(":", 1)[0]
+    return payload
+
+
+@app.get("/harness/runs/{run_id}")
+def harness_run(run_id: str):
+    if not HARNESS_API:
+        raise HTTPException(404, detail={"code": "disabled"})
+    record = runs.get(run_id)
+    if record is None:
+        raise HTTPException(404, detail={"code": "not_found", "run_id": run_id})
+    return _public_run(record)
+
+
 def _sse(event: str, payload: dict) -> str:
     return f"event: {event}\ndata: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
-async def _produce_turn(req: ChatRequest, s: dict, queue: asyncio.Queue) -> None:
+async def _produce_turn(req: ChatRequest, s: dict, queue: asyncio.Queue, run) -> bool:
+    """跑一轮并推事件。成功返回 True；失败时自己推 error 事件并返回 False。"""
     reply = None
     try:
         parts = []
@@ -110,38 +179,71 @@ async def _produce_turn(req: ChatRequest, s: dict, queue: asyncio.Queue) -> None
              "turn": 0, "round_no": len(s["history"]) // 2, "used_tools": [],
              "history": "\n".join(s["history"][-8:])},
             stream_mode="custom",
+            config={"callbacks": [run.recorder]},
         ):
             if not isinstance(event, dict):
                 continue
             if event.get("token"):
+                run.mark_first_token()
                 parts.append(event["token"])
                 await queue.put(_sse("token", {"text": event["token"]}))
             if "reply_done" in event:
                 reply = event["reply_done"]
+                run.mark_reply(reply)
                 s["history"].extend([f"玩家：{req.message}", f"老陈：{reply}"])
                 await queue.put(_sse("reply_done", {"reply": reply}))
         if reply is None:
             reply = "".join(parts)
+            run.mark_reply(reply, timed=False)
             s["history"].extend([f"玩家：{req.message}", f"老陈：{reply}"])
             await queue.put(_sse("reply_done", {"reply": reply}))
         await queue.put("data: [DONE]\n\n")
-    except Exception:
-        logger.exception("流式交谈失败（player=%s）", s["player_id"])
+        return True
+    except Exception as exc:
+        run.fail(exc)
+        logger.exception("流式交谈失败（run=%s, player=%s）", run.run_id, s["player_id"])
         await queue.put(_sse("error", {
-            "phase": "saving" if reply is not None else "reply",
+            "phase": "saving" if run.reply_delivered else "reply",
             "message": "本轮交谈未能完成，请重新连接后核对记录。",
+            "run_id": run.run_id,
         }))
+        return False
 
 
-async def _run_stream_turn(req: ChatRequest, s: dict, queue: asyncio.Queue) -> None:
+async def _run_stream_turn(req: ChatRequest, s: dict, queue: asyncio.Queue, run=None) -> None:
+    run = run or new_run(req.session_id, "stream", player_id=s.get("player_id"))
     try:
-        lock = session_locks[req.session_id]
-        if lock.locked():
-            await queue.put(_sse("waiting", {}))
+        ahead = gate.pending(req.session_id)
+        if ahead:
+            await queue.put(_sse("waiting", {"ahead": ahead}))
         # 同一会话按顺序执行，下一轮不会在上一轮记忆写完前开始检索。
-        async with lock:
-            await _produce_turn(req, s, queue)
+        async with gate.slot(req.session_id) as slot:
+            run.queue_ms = slot.waited_ms
+            if await _produce_turn(req, s, queue, run):
+                run.finish(OK)
+    except QueueFull:
+        run.finish(BUSY)
+        await queue.put(_sse("error", {
+            "phase": "busy", "message": BUSY_MESSAGE, "run_id": run.run_id,
+        }))
+    except QueueTimeout:
+        run.finish(QUEUE_TIMEOUT)
+        await queue.put(_sse("error", {
+            "phase": "queue", "message": TIMEOUT_MESSAGE, "run_id": run.run_id,
+        }))
+    except asyncio.CancelledError:
+        # 进程被停（或任务被取消）时，这一轮也会留一条记录
+        run.finish(CANCELLED)
+        raise
+    except Exception as exc:
+        # _produce_turn 自己已经处理过业务异常，这里兜住闸门之外的意外
+        run.fail(exc)
+        logger.exception("流式轮次异常（run=%s）", run.run_id)
+        await queue.put(_sse("error", {
+            "phase": "reply", "message": "本轮交谈未能完成。", "run_id": run.run_id,
+        }))
     finally:
+        runs.add(run)
         await queue.put(None)
 
 
@@ -149,8 +251,9 @@ async def _run_stream_turn(req: ChatRequest, s: dict, queue: asyncio.Queue) -> N
 async def chat_stream(req: ChatRequest):
     s = _get_session(req.session_id)
     queue = asyncio.Queue()
+    run = new_run(req.session_id, "stream", player_id=s["player_id"])
     # 页面刷新只断开事件读取，已经开始的记忆保存会继续完成。
-    task = asyncio.create_task(_run_stream_turn(req, s, queue))
+    task = asyncio.create_task(_run_stream_turn(req, s, queue, run))
     active_turns.add(task)
     task.add_done_callback(active_turns.discard)
 
@@ -161,7 +264,8 @@ async def chat_stream(req: ChatRequest):
                 break
             yield event
 
-    return StreamingResponse(generator(), media_type="text/event-stream")
+    return StreamingResponse(generator(), media_type="text/event-stream",
+                             headers={"X-Run-Id": run.run_id, "Cache-Control": "no-store"})
 
 
 @app.get("/")

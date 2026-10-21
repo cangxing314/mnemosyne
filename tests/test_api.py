@@ -4,7 +4,7 @@ import json
 import os
 import socket
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -18,6 +18,7 @@ with patch("dotenv.load_dotenv", return_value=False), patch.dict(os.environ, {
     with patch("app.agent.graph.build_graph"):
         from app import api
 
+from app.agent.harness import QueueFull, QueueTimeout, RunRegistry, TurnGate
 from app.memory.models import Memory
 from app.world.models import Base, InventoryItem, Player, Relationship, TurnLog
 
@@ -29,6 +30,21 @@ def local_connect(sock, address):
     if isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1"):
         return socket_connect(sock, address)
     raise AssertionError("测试不允许访问外网")
+
+
+class RejectingGate:
+    """闸门在进入时直接拒绝，用来验接口把两种拒绝映射成什么状态码。"""
+
+    def __init__(self, error):
+        self.error = error
+
+    def pending(self, session_id):
+        return 1
+
+    @asynccontextmanager
+    async def slot(self, session_id):
+        raise self.error
+        yield
 
 
 class InterfaceTests(unittest.TestCase):
@@ -43,6 +59,10 @@ class InterfaceTests(unittest.TestCase):
         Base.metadata.create_all(self.engine)
         self.db = self.patches.enter_context(patch("app.api.get_engine", return_value=self.engine))
         self.patches.enter_context(patch.dict(api.sessions, {}, clear=True))
+        self.gate = self.patches.enter_context(patch.object(
+            api, "gate", TurnGate(max_concurrency=4, per_session=2, wait_timeout=5)))
+        self.runs = self.patches.enter_context(patch.object(
+            api, "runs", RunRegistry(capacity=50, path=None)))
         self.client = TestClient(api.app)
         self.addCleanup(self.client.close)
         with Session(self.engine) as session:
@@ -106,6 +126,57 @@ class InterfaceTests(unittest.TestCase):
         self.assertNotIn("internal details", response.text)
         self.assertEqual(api.sessions["a"]["history"], [])
 
+    def test_chat_returns_run_id_and_records_ok(self):
+        api.sessions["a"] = {"player_id": 1, "history": []}
+        with patch.object(api.graph, "invoke", return_value={"npc_reply": "嗯。"}):
+            response = self.client.post("/chat", json={"session_id": "a", "message": "你好"})
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["reply"], "嗯。")
+        record = self.runs.get(payload["run_id"])
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(record["mode"], "chat")
+        self.assertEqual(api.sessions["a"]["history"], ["玩家：你好", "老陈：嗯。"])
+
+    def test_busy_session_is_rejected_with_429(self):
+        self.patches.enter_context(patch.object(api, "gate", RejectingGate(QueueFull("a"))))
+        response = self.client.post("/chat", json={"session_id": "a", "message": "你好"})
+        self.assertEqual(response.status_code, 429)
+        detail = response.json()["detail"]
+        self.assertEqual(detail["code"], "busy")
+        self.assertEqual(self.runs.get(detail["run_id"])["status"], "busy")
+
+    def test_queue_timeout_is_rejected_with_503(self):
+        self.patches.enter_context(patch.object(api, "gate", RejectingGate(QueueTimeout("a"))))
+        response = self.client.post("/chat", json={"session_id": "a", "message": "你好"})
+        self.assertEqual(response.status_code, 503)
+        detail = response.json()["detail"]
+        self.assertEqual(detail["code"], "queue_timeout")
+        self.assertEqual(self.runs.get(detail["run_id"])["status"], "queue_timeout")
+
+    def test_stream_failure_is_kept_for_lookup_without_dialogue_text(self):
+        api.sessions["a"] = {"player_id": 1, "history": []}
+        class FakeGraph:
+            async def astream(self, *args, **kwargs):
+                yield {"reply_done": "听见了。"}
+                raise RuntimeError("boom")
+        with patch.object(api, "graph_stream", FakeGraph()), self.assertLogs("app.api", level="ERROR"):
+            response = self.client.post("/chat/stream", json={"session_id": "a", "message": "机密内容"})
+        run_id = response.headers["x-run-id"]
+        record = self.client.get(f"/harness/runs/{run_id}").json()
+        self.assertEqual(record["status"], "save_failed")
+        self.assertEqual(record["error"].split(":", 1)[0], "RuntimeError")
+        self.assertNotIn("机密内容", json.dumps(record, ensure_ascii=False))
+        self.assertEqual(self.client.get("/harness/runs").json()[0]["run_id"], run_id)
+
+    def test_harness_api_can_be_disabled(self):
+        self.patches.enter_context(patch.object(api, "HARNESS_API", False))
+        self.assertEqual(self.client.get("/harness/runs").status_code, 404)
+        self.assertEqual(self.client.get("/harness/runs/whatever").status_code, 404)
+
+    def test_unknown_run_id_is_404(self):
+        self.assertEqual(self.client.get("/harness/runs/nope").status_code, 404)
+
     def test_frontend_files_are_served(self):
         for path, content_type in (("/", "text/html"), ("/static/style.css", "text/css"),
                                    ("/static/app.js", "javascript")):
@@ -113,7 +184,3 @@ class InterfaceTests(unittest.TestCase):
                 result = self.client.get(path)
                 self.assertEqual(result.status_code, 200)
                 self.assertIn(content_type, result.headers["content-type"])
-
-
-if __name__ == "__main__":
-    unittest.main()
