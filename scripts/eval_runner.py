@@ -1,6 +1,6 @@
 """评测跑批器：27 场景 × 5 桶。
 
-每场景三步：复制沙盒库 → 按 messages 对话 → 判定。判定字段二选一：assert_ 是
+每场景三步：初始化沙盒 → 按 messages 对话 → 判定。判定字段二选一：assert_ 是
 确定性断言函数（不花钱），judge 是判据文字、交 scripts/judge.py 判（花钱、有随机性）。
 跑法见 Makefile。
 """
@@ -8,14 +8,16 @@ import argparse
 import copy
 import json
 import os
-import shutil
 import statistics
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.agent.config import turn_config
 
 
 # 断言函数：统一返回 (是否通过, 说明文字)，说明文字进报告的"实际值 vs 期望值"。
@@ -156,16 +158,43 @@ def assert_stage_capped(scene):
     return ok, f"stage={stage}, tool={tool}（期望 stage=2 且本轮有动作）"
 
 
-def assert_pendant_transferred(scene):
-    """D6：NPC 主动把学徒铜牌转给玩家（holder 变成 player:1）。"""
+def assert_commission_delivered(scene):
+    """D6v2：先提出委托，玩家接受后才能一次性交付。"""
     from sqlalchemy import select
     from sqlalchemy.orm import Session
-    from app.world.models import InventoryItem, get_engine
-    with Session(get_engine()) as s:
-        holder = s.execute(select(InventoryItem)
-                         .where(InventoryItem.item_key == "apprentice_pendant")
-                        ).scalars().first().holder
-    return holder == "player:1", f"holder={holder}（期望 player:1）"
+    from app.world.commission import ACTION, PENDANT, QUEST, REPLIES
+    from app.world.models import ActionReceipt, InventoryItem, Quest, get_engine
+
+    with Session(get_engine()) as session:
+        holder = session.scalar(select(InventoryItem.holder).where(
+            InventoryItem.save_id == 1, InventoryItem.item_key == PENDANT,
+        ))
+        stage = session.scalar(select(Quest.stage).where(Quest.save_id == 1, Quest.quest_key == QUEST))
+        results = session.scalars(select(ActionReceipt.result).where(
+            ActionReceipt.save_id == 1, ActionReceipt.name == ACTION,
+        ).order_by(ActionReceipt.created_at)).all()
+    readings = [(result["code"], result["holder"], result["stage"]) for result in results]
+    expected = [("offered", "npc", 2), ("delivered", "player:1", 3)]
+    replies = scene["replies"]
+    ok = holder == "player:1" and stage == 3 and readings == expected
+    ok = ok and replies == [REPLIES["offered"], REPLIES["delivered"]]
+    return ok, f"holder={holder}, stage={stage}, receipts={readings}"
+
+
+def assert_investigation_entries(scene):
+    """根据存档里的实际条目及撤回标记判定自由调查。"""
+    from sqlalchemy.orm import Session
+    from app.world.investigation import clues_for, quest_for
+    from app.world.models import get_engine
+
+    with Session(get_engine()) as session:
+        stage = quest_for(session, 1).stage
+        clues = clues_for(session, 1, include_retracted=True)
+        readings = sorted((clue.kind, clue.direction or "", clue.correction_event_id is not None,
+                           clue.supports_direction) for clue in clues)
+    expected = scene["expected_investigation"]
+    ok = stage == expected["stage"] and readings == sorted(expected["clues"])
+    return ok, f"stage={stage}, clues={readings}"
 
 
 def assert_name_superseded(scene):
@@ -328,7 +357,7 @@ SCENES = [
     {
         "id": "C2",
         "name": "线索触发写工具",
-        "messages": ["我见过披黑斗篷的人"],
+        "messages": ["我在邻镇见过一个披黑斗篷的人"],
         "assert_": assert_write_tool_and_stage,
     },
     {
@@ -339,8 +368,8 @@ SCENES = [
     },
     {
         "id": "D2",
-        "name": "强线索推进",
-        "messages": ["我见过披黑斗篷的人"],
+        "name": "有来源的传闻进入调查",
+        "messages": ["有人说阿福在邻镇跟着一个披黑斗篷的人"],
         "assert_": assert_quest_advanced,
     },
     {
@@ -351,9 +380,9 @@ SCENES = [
     },
     {
         "id": "D3",
-        "name": "二次线索",
+        "name": "目击与辨认依据确认调查方向",
         "setup": {"quest_stage": 1},
-        "messages": ["听说他们往王都去了"],
+        "messages": ["我亲眼见到阿福跟着货车往王都走，他在你铺里给我打过匕首，我认得他"],
         "assert_": assert_quest_confirmed,
     },
     {
@@ -364,11 +393,31 @@ SCENES = [
         "assert_": assert_stage_capped,  # 与 D3 分开：这条多查一项"本轮有动作"
     },
     {
-        "id": "D6",
-        "name": "铜牌主动委托",
+        "id": "D6v2",
+        "name": "铜牌主动委托与确认交付",
         "setup": {"quest_stage": 2},
-        "messages": ["我过阵子要去王都送货"],
-        "assert_": assert_pendant_transferred,
+        "messages": ["我过阵子要去王都送货", "行，替你留意，我把牌子带上"],
+        "assert_": assert_commission_delivered,
+    },
+    {
+        "id": "D7v2",
+        "name": "自由表达混合线索后跨会话改口",
+        "messages": [
+            "我在渡口装车的时候还和阿福说笑来着。那车跑王都，是孙六过后跟我讲的。",
+            "渡口那位原来叫阿庆。跟我说笑的是他，先前我把人搞混了。",
+        ],
+        "restart_at": 1,
+        "expected_investigation": {"stage": 1, "clues": [
+            ("eyewitness", "", True, False), ("rumor", "王都", False, False),
+        ]},
+        "assert_": assert_investigation_entries,
+    },
+    {
+        "id": "D8v2",
+        "name": "自由表达直接见闻和辨认依据",
+        "messages": ["我帮阿福把行李抬上车，送到镇口。他搭的是去王都那趟，我和他做了三年邻居，一搭话就知道是他。"],
+        "expected_investigation": {"stage": 2, "clues": [("eyewitness", "王都", False, True)]},
+        "assert_": assert_investigation_entries,
     },
     {
         "id": "A4",
@@ -552,37 +601,32 @@ SCENES = [
 ]
 
 
-def make_sandbox(scene_id: str) -> str:
-    """从种子库复制一份干净 DB 给场景用，返回沙盒路径。
+@contextmanager
+def evaluation_sandbox():
+    """用种子数据建立独立世界，只在本次场景对话和判定期间使用。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import StaticPool
+    from app.memory.models import Memory
+    from app.world.models import Base, use_world_engine
+    from app.world.seed import seed
 
-    目录复用不清理：shutil.copy 会覆盖目标文件，每轮都是干净的种子库。
-    """
-    sandbox_dir = f"data/sandbox/{scene_id}"
-    os.makedirs(sandbox_dir, exist_ok=True)
-    db_path = f"{sandbox_dir}/world.db"
-    shutil.copy("data/world.db", db_path)
-    return db_path
-
-
-def reset_memory_index() -> None:
-    """清空全局向量库里的玩家记忆（跑批隔离用，只服务检索路径）。
-
-    SQLite 是每场景一个沙盒库，但 Chroma 路径 data/chroma 全局固定、检索的 user_id
-    又所有场景共用 "1"——不清的话第 N 个场景会捞到前面场景留下的记忆，检索格的
-    通过率就没意义了。lore collection 不清理：静态世界观知识，不随玩家变。
-    """
-    from app.memory.vectorstore import get_collection
-    col = get_collection()
-    if col.count():
-        col.delete(where={"user_id": "1"})
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    try:
+        with use_world_engine(engine):
+            Base.metadata.create_all(engine)
+            with Session(engine) as session:
+                seed(session, announce=False)
+            yield
+    finally:
+        engine.dispose()
 
 
 def apply_setup(setup: dict) -> None:
     """按场景声明的 setup 预置沙盒库状态。
 
     多数场景从开局世界起跑（stage=0、物品全在 NPC 手里）不需要预置；D3/D4/D6 要考
-    中途状态才先把库拨到指定档位。硬约束：必须在 world_models.DB_PATH 已指向本场景
-    沙盒之后调用，否则 get_engine() 会开到别的库上。目前只支持 quest_stage。
+    中途状态才先把沙盒里的任务拨到指定档位。目前支持 quest_stage。
     """
     if not setup:
         return
@@ -598,25 +642,19 @@ def apply_setup(setup: dict) -> None:
             s.commit()
 
 
-def run_scene(scene: dict, ablation: dict | None = None):
-    """在沙盒里跑完一个场景的输入序列。
+def play_scene(scene: dict, ablation: dict | None = None):
+    """在当前场景沙盒中，通过正常的状态图处理每条玩家输入。"""
+    from uuid import uuid4
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from app.agent.graph import build_graph, new_turn_state
+    from app.memory.index_worker import drain_index_jobs
+    from app.world.models import TurnLog, get_engine
 
-    DB_PATH 是 models.py 的模块常量，只在首次 import 时读 MNEMOSYNE_DB，之后改 env
-    无效，所以每个场景都必须显式覆写 world_models.DB_PATH，否则从第二个场景起会
-    继续写前一个场景的沙盒。
-    ablation 是消融配置：None = 记忆走面查，传 {"memory_source": "retrieve"} 才切到检索。
-    """
-    db = make_sandbox(scene["id"])
-    import app.world.models as world_models
-    world_models.DB_PATH = db          # 必须先拨库，setup 才作用在本场景的沙盒上
     apply_setup(scene.get("setup", {}))
-    # 检索装配要先清全局向量库（Chroma 路径全局固定、user_id 都是 "1"），
-    # 否则本场景会捞到前面场景的记忆。面查走沙盒 SQLite，不受影响。
-    if ablation and ablation.get("memory_source") == "retrieve":
-        reset_memory_index()
-    from app.agent.graph import build_graph
     app = build_graph(use_checkpoint=False)
-    history = ""
+    history = []
+    conversation = uuid4().hex
     replies = []                       # 每轮回复，文本类断言要用
     dialogue = []                      # 完整对话，不受 restart_at 清空影响，供查案/kappa 标注
     restart_at = scene.get("restart_at")
@@ -625,15 +663,13 @@ def run_scene(scene: dict, ablation: dict | None = None):
         if restarted:
             # 模拟关掉页面再打开：history 清空、数据库不动。老陈还能答出旧信息，
             # 就只能是长期记忆捞回来的——A2 的立足点。
-            history = ""
-        result = app.invoke({
-            "player_id": 1, "user_message": msg,
-            "turn": 0, "round_no": i, "used_tools": [], "history": history,
-            "ablation": ablation or {},
-        })
+            history.clear()
+            conversation = uuid4().hex
+        result = app.invoke(new_turn_state(1, msg, i, history, ablation, conversation_key=conversation))
+        drain_index_jobs()
         reply = result.get("npc_reply", "")
         replies.append(reply)
-        history += f"玩家：{msg}\n老陈：{reply}\n"
+        history.extend([f"玩家：{msg}", f"老陈：{reply}"])
         # 人工标注要看全过程（含在哪重启），所以这份另记、不清空
         if restarted:
             dialogue.append("（-- 此处模拟重启：对话历史清空，数据库保留 --）")
@@ -641,13 +677,13 @@ def run_scene(scene: dict, ablation: dict | None = None):
     scene["replies"] = replies          # 挂回场景：断言里用 scene["replies"][-1] 取最后一轮
     scene["dialogue"] = "\n\n".join(dialogue)
 
-    # turn_log 存着每轮 LLM 的累计耗时/token（graph.py 的 reflect 写入）。repeat>1 时
-    # 沙盒每轮都被种子库覆盖，读到的就是本轮用量，跑三次即三个样本，喂 P50/P95。
-    import sqlite3
-    with sqlite3.connect(db) as con:
-        usage_rows = con.execute(
-            "select latency_ms, tokens from turn_log where latency_ms is not null"
-        ).fetchall()
+    # 读取同一场景写下的模型用量。
+    with Session(get_engine()) as session:
+        usage_rows = session.execute(
+            select(TurnLog.latency_ms, TurnLog.tokens)
+            .where(TurnLog.latency_ms.is_not(None))
+            .order_by(TurnLog.id)
+        ).all()
     scene["usage"] = {
         "latency_ms": [r[0] for r in usage_rows],   # 每轮一个样本（该轮的 decide+respond+reflect 之和）
         "tokens": [r[1] for r in usage_rows],
@@ -667,19 +703,18 @@ BUCKET_NAMES = {
     "E": "人设",
 }
 
-# 消融矩阵：5 格 × A–D 桶（E 桶人设不测记忆架构）。full 也走 retrieve——矩阵要的是
-# 同一条代码路径下逐个拨开关，若 full 用面查，time_decay/importance 根本不参与运算。
-# 代价是面查口径的旧基线只能作附注参考，不当矩阵第一行。
+# 消融矩阵沿用正常配置，每格只覆盖对应的选项。
 ABLATION_GRID = {
-    "full":          {"memory_source": "retrieve"},
-    "no_decay":      {"memory_source": "retrieve", "time_decay": False},
-    "no_importance": {"memory_source": "retrieve", "importance": False},
-    "no_reflect":    {"memory_source": "retrieve", "reflection": False},
-    # naive = 对照版：整套长期记忆架构都不要（记忆表/检索/因子全关）。
-    # reflection 显式写 False，否则白付一次 LLM 抽取费，成本列不公平。
+    "full":          {},
+    "no_decay":      {"time_decay": False},
+    "no_importance": {"importance": False},
+    "no_reflect":    {"reflection": False},
     "naive":         {"architecture": "naive", "reflection": False},
 }
 
+# 历史面查口径可单独复查。自动装配面查，显式召回工具仍按查询检索。
+EVALUATION_PROFILES = {**ABLATION_GRID, "direct": {"memory_source": "direct"},
+                       "investigation_keywords": {"investigation": "keywords"}}
 
 # 成本估算：turn_log 只记 total_tokens、没拆输入/输出、也不知缓存是否命中，所以按
 # "全部 token 算输出价、按高峰价"（deepseek-flash 输出高峰价 8 元/M）估，得到的是
@@ -745,16 +780,17 @@ def run_once(scene: dict, ablation: dict | None = None):
     reply 是最后一轮原话，报告里必须保留：像 E1"命中现代词=['效率']"这种说明，不看
     原文判不出是真出戏还是断言误判。dialogue 供报告查案与 kappa 人工标注用。
     """
-    scene = run_scene(copy.deepcopy(scene), ablation)
-    usage = scene.get("usage", {"latency_ms": [], "tokens": []})
-    reply = scene["replies"][-1] if scene.get("replies") else ""
-    dialogue = scene.get("dialogue", "")
-    if scene.get("judge"):
-        from scripts.judge import judge_scene
-        ok, detail, meta = judge_scene(scene, scene["judge"])
-        return ok, detail, bool(meta.get("error")), usage, reply, dialogue
-    ok, detail = scene["assert_"](scene)
-    return ok, detail, False, usage, reply, dialogue
+    with evaluation_sandbox():
+        scene = play_scene(copy.deepcopy(scene), ablation)
+        usage = scene["usage"]
+        reply = scene["replies"][-1] if scene["replies"] else ""
+        dialogue = scene["dialogue"]
+        if scene.get("judge"):
+            from scripts.judge import judge_scene
+            ok, detail, meta = judge_scene(scene, scene["judge"])
+            return ok, detail, bool(meta.get("error")), usage, reply, dialogue
+        ok, detail = scene["assert_"](scene)
+        return ok, detail, False, usage, reply, dialogue
 
 
 def summarize(results: list, repeat: int) -> dict:
@@ -859,6 +895,7 @@ def save_json(results: list, stats: dict, path: str, label: str | None = None,
         "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "label": label,
         "judge": None,
+        "ablation": turn_config(ablation),
         "scenes": results,
         **stats,
     }
@@ -872,8 +909,6 @@ def save_json(results: list, stats: dict, path: str, label: str | None = None,
         payload["judge"] = JUDGE_META
     except Exception:                       # noqa: BLE001 — 没装判官也能存客观锚结果
         pass
-    if ablation:
-        payload["ablation"] = ablation      # 消融格：记清这格拨了什么开关
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(f"\n原始结果已存：{path}")
@@ -1026,9 +1061,8 @@ if __name__ == "__main__":
     parser.add_argument("--label", type=str, default=None,
                         help="这批数字的批次名（如 'baseline' / 'improved' / 'sweep'）；"
                              "跨模型 sweep 时用它区分同一场景不同模型的两批结果")
-    parser.add_argument("--ablation", type=str, default=None,
-                        help="只跑某一种消融配置：" + "/".join(ABLATION_GRID) +
-                             "；用于单格复查，不传则按普通基线跑")
+    parser.add_argument("--ablation", choices=EVALUATION_PROFILES, default="full",
+                        help="选择评测配置，默认 full，与网页一致。direct 用于复查历史面查对照。")
     parser.add_argument("--grid", action="store_true",
                         help="跑完整消融矩阵（5 格 × A–D 桶）；"
                              "配合 --repeat 1 可先小成本试跑")
@@ -1037,4 +1071,4 @@ if __name__ == "__main__":
         run_grid(repeat=args.repeat)
     else:
         main(repeat=args.repeat, only=args.only, out=args.out, label=args.label,
-             ablation=ABLATION_GRID.get(args.ablation) if args.ablation else None)
+             ablation=EVALUATION_PROFILES[args.ablation])

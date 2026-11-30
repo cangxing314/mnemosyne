@@ -2,107 +2,133 @@ import asyncio
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
+from typing import Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-from sqlalchemy import select
+from pydantic import BaseModel, Field
+from sqlalchemy import and_, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.agent.graph import build_graph
+from app.agent.graph import build_graph, new_turn_state
 from app.agent.harness import (BUSY, CANCELLED, OK, QUEUE_TIMEOUT, QueueFull,
                                QueueTimeout, RunRegistry, TurnGate, new_run)
-from app.memory.models import Memory
-from app.memory.controls import (MemoryControlError, deactivate_memory, edit_memory,
-                                 list_memories, reindex_memory)
-from app.analytics import session_metrics
-from app.world.models import InventoryItem, Relationship, TurnLog, get_engine
-from app.world.state import create_player
+from app.memory.index_worker import drain_index_jobs, repair_index
+from app.memory.models import Memory, MemoryEvent, MemoryIndex
+from app.memory.store import find_active
+from app.world.actions import ActionConflict
+from app.world.commission import PENDANT
+from app.world.investigation import (
+    apprentice_introduced, clue_view, clues_for, courier_action, is_letter_promise, quest_for,
+)
+from app.world.models import ActionReceipt, ChatTurn, InventoryItem, Quest, Relationship, TurnLog, get_engine
+from app.world.sessions import (
+    CHAT_REQUEST, conversation_key, find_save_id, get_turn_context, open_followup,
+    open_save, prepare_turn, save_reply,
+)
 
 
-# 会话映射仍保存在进程内，服务重启后会创建新的玩家。
-sessions: dict[str, dict] = {}
 active_turns: set[asyncio.Task] = set()
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="老陈铁匠铺")
+async def _work_memory_index():
+    try:
+        await asyncio.to_thread(repair_index)
+    except SQLAlchemyError:
+        logger.exception("检查漏排索引任务失败")
+    while True:
+        try:
+            count = await asyncio.to_thread(drain_index_jobs, 1)
+        except SQLAlchemyError:
+            logger.exception("索引数据库操作失败")
+            count = 0
+        if not count:
+            await asyncio.sleep(2)
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    task = None
+    if os.getenv("MNEMOSYNE_INDEX_WORKER") == "embedded":
+        task = asyncio.create_task(_work_memory_index())
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+app = FastAPI(title="老陈铁匠铺", lifespan=lifespan)
 app.mount("/img", StaticFiles(directory="static/img"), name="img")
 app.mount("/static", StaticFiles(directory="static"), name="static")
-graph = build_graph()
-graph_stream = build_graph(use_checkpoint=False)
+graph = build_graph(use_checkpoint=False)
+graph_stream = graph
 
-# 同会话串行、全局并发封顶；排队超限或等太久直接拒，不重跑整轮
+# 同存档串行、全局并发封顶。
 gate = TurnGate.from_env()
 runs = RunRegistry.from_env()
-# 运行记录接口带 session/player 标识，默认开，部署时可关掉
+# 部署时可关闭运行查询接口。
 HARNESS_API = os.getenv("MNEMOSYNE_HARNESS_API", "1") != "0"
 
 BUSY_MESSAGE = "前面还有一轮没说完，等它结束再来。"
 TIMEOUT_MESSAGE = "排队太久了，歇一会儿再来。"
 
 
-class ChatRequest(BaseModel):
-    message: str
-    session_id: str = "default"
-
-
-class MemoryEditRequest(BaseModel):
-    session_id: str
-    text: str
-
-
 class SessionRequest(BaseModel):
-    session_id: str
+    session_id: str = Field(min_length=1, max_length=128)
 
 
-def _history_context(s: dict) -> str:
-    return "\n".join(s["history"][s.get("context_from", 0):][-8:])
+class CourierRequest(SessionRequest):
+    operation: Literal["deliver", "bring_back"]
+    request_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1, max_length=64)
 
 
-def _new_visitor_name() -> str:
-    """名字不重复，避免服务重启后把新会话认成旧玩家。"""
-    return f"访客-{uuid4().hex[:8]}"
-
-
-def _get_session(session_id: str) -> dict:
-    s = sessions.get(session_id)
-    if s is None:
-        s = sessions[session_id] = {"history": [], "player_id": create_player(_new_visitor_name())}
-    return s
+class ChatRequest(SessionRequest):
+    message: str
+    request_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1, max_length=64)
 
 
 @app.post("/chat")
 async def chat(req: ChatRequest):
-    current = sessions.get(req.session_id)
-    run = new_run(req.session_id, "chat", player_id=current["player_id"] if current else None)
+    run = new_run(req.session_id, "chat")
     try:
-        async with gate.slot(req.session_id) as slot:
+        save_id = await run_in_threadpool(open_save, req.session_id)
+        run.player_id = save_id
+        key = conversation_key(req.session_id)
+        async with gate.slot(str(save_id)) as slot:
             run.queue_ms = slot.waited_ms
-            s = _get_session(req.session_id)
-            run.player_id = s["player_id"]
             try:
-                result = await run_in_threadpool(graph.invoke, {
-                    "player_id": s["player_id"], "user_message": req.message,
-                    "turn": 0, "round_no": len(s["history"]) // 2,
-                    "ablation": {}, "used_tools": [],
-                    "history": _history_context(s),
-                }, config={"configurable": {"thread_id": req.session_id},
-                           "callbacks": [run.recorder]})
+                reply = await run_in_threadpool(prepare_turn, save_id, req.request_id, req.message)
+                if reply is None:
+                    round_no, history = await run_in_threadpool(get_turn_context, save_id, key)
+                    result = await run_in_threadpool(
+                        graph.invoke,
+                        new_turn_state(save_id, req.message, round_no, history,
+                                       request_id=req.request_id, conversation_key=key),
+                        config={"callbacks": [run.recorder]},
+                    )
+                    reply = result.get("npc_reply", "")
+                    await run_in_threadpool(save_reply, save_id, round_no, run.run_id,
+                                            req.message, reply, req.request_id, key)
+            except ActionConflict as exc:
+                run.fail(exc)
+                raise HTTPException(409, detail={"code": "request_conflict", "message": str(exc)}) from exc
             except Exception as exc:
                 run.fail(exc)
-                logger.exception("交谈失败（run=%s, player=%s）", run.run_id, s["player_id"])
+                logger.exception("交谈失败（run=%s, player=%s）", run.run_id, run.player_id)
                 raise HTTPException(502, detail={
                     "code": run.status, "run_id": run.run_id,
                     "message": "本轮没有说完，换一句再试。",
                 }) from exc
 
-            reply = result.get("npc_reply", "")
             run.mark_reply(reply)
             run.finish(OK)
-            s["history"].extend([f"玩家：{req.message}", f"老陈：{reply}"])
             return {"reply": reply, "run_id": run.run_id}
     except QueueFull:
         run.finish(BUSY)
@@ -121,94 +147,153 @@ async def chat(req: ChatRequest):
         runs.add(run)
 
 
+@app.post("/session/followup")
+def session_followup(req: SessionRequest):
+    token = open_followup(req.session_id)
+    if token is None:
+        raise HTTPException(404, detail={"code": "save_not_found"})
+    return {"session_id": token}
+
+
 @app.get("/history")
-def history(session_id: str = "default"):
-    s = sessions.get(session_id)
-    if s is None:
-        return []
-    # 回复完成就加入会话历史；反思尚未结束时刷新，也能恢复刚才的交谈。
-    return [{"who": "user" if i % 2 == 0 else "npc", "text": text.split("：", 1)[1]}
-            for i, text in enumerate(s["history"])]
+def history(session_id: str = Query(min_length=1, max_length=128)):
+    with Session(get_engine()) as session:
+        save_id = find_save_id(session, session_id)
+        if save_id is None:
+            return []
+        turns = session.scalars(
+            select(ChatTurn).where(ChatTurn.save_id == save_id, ChatTurn.conversation_key == conversation_key(session_id))
+            .order_by(ChatTurn.round_no)
+        )
+        return [
+            {"who": speaker, "text": text}
+            for turn in turns
+            for speaker, text in (("user", turn.user_message), ("npc", turn.npc_reply))
+        ]
 
 
 @app.get("/session/state")
-def session_state(session_id: str):
-    s = sessions.get(session_id)
-    if s is None:
-        return {"started": False, "turns": 0, "trust": 0, "memories": [], "items": []}
-    player_id = s["player_id"]
+def session_state(session_id: str = Query(min_length=1, max_length=128)):
     with Session(get_engine()) as session:
-        trust = session.scalar(select(Relationship.trust).where(Relationship.player_id == player_id))
+        save_id = find_save_id(session, session_id)
+        if save_id is None:
+            return {"started": False, "turns": 0, "trust": 0, "memories": [], "items": [], "quests": []}
+        trust = session.scalar(select(Relationship.trust).where(Relationship.player_id == save_id))
         memories = session.scalars(select(Memory).where(
-            Memory.user_id == str(player_id), Memory.is_active.is_(True),
-            Memory.kind != "summary",
+            Memory.user_id == str(save_id), Memory.is_active.is_(True), Memory.kind != "summary",
         ).order_by(Memory.id.desc())).all()
         items = session.scalars(select(InventoryItem).where(
-            InventoryItem.holder == f"player:{player_id}", InventoryItem.quantity > 0,
+            InventoryItem.save_id == save_id, InventoryItem.holder == f"player:{save_id}",
+            InventoryItem.quantity > 0,
         )).all()
+        quests = session.scalars(select(Quest).where(Quest.save_id == save_id).order_by(Quest.quest_key)).all()
         return {
             "started": True,
-            "turns": session.query(TurnLog).filter(TurnLog.player_id == player_id).count(),
+            "turns": session.scalar(select(func.count()).select_from(ChatTurn).where(
+                ChatTurn.save_id == save_id, ChatTurn.conversation_key == conversation_key(session_id),
+            )),
             "trust": trust if trust is not None else 0,
             "memories": [{"key": m.key, "kind": m.kind, "text": m.content_raw} for m in memories],
             "items": [{"name": i.item_name, "quantity": i.quantity} for i in items],
+            "quests": [{"key": q.quest_key, "title": q.title, "stage": q.stage} for q in quests],
         }
 
 
-@app.get("/session/memories")
-def session_memories(session_id: str):
-    s = sessions.get(session_id)
-    return [] if s is None else list_memories(get_engine(), str(s["player_id"]))
+@app.get("/session/memory")
+def session_memory(session_id: str = Query(min_length=1, max_length=128),
+                   limit: int = Query(30, ge=1, le=100)):
+    with Session(get_engine()) as session:
+        save_id = find_save_id(session, session_id)
+        if save_id is None:
+            return {"memories": [], "events": []}
+        rows = session.execute(
+            select(Memory, MemoryEvent, MemoryIndex.state, MemoryIndex.attempts)
+            .outerjoin(MemoryEvent, and_(MemoryEvent.id == Memory.source_event_id, MemoryEvent.save_id == save_id))
+            .outerjoin(MemoryIndex, MemoryIndex.memory_id == Memory.id)
+            .where(Memory.user_id == str(save_id))
+            .order_by(Memory.id.desc()).limit(limit)
+        ).all()
+        events = session.scalars(select(MemoryEvent).where(
+            MemoryEvent.save_id == save_id,
+            MemoryEvent.kind.in_(("visit", "delivery", "letter_sent", "letter_received")),
+        ).order_by(MemoryEvent.id.desc()).limit(limit)).all()
+        return {
+            "memories": [
+                {"id": memory.id, "key": memory.key, "kind": memory.kind, "text": memory.content_raw,
+                 "version": memory.version, "active": memory.is_active, "superseded_by": memory.superseded_by,
+                 "source": {"event_id": source.id, "round_no": source.round_no,
+                            "message": source.text, "quote": memory.source_quote} if source else None,
+                 "index_state": status or "unindexed", "index_attempts": attempts or 0}
+                for memory, source, status, attempts in rows
+            ],
+            "events": [{"id": item.id, "kind": item.kind, "text": item.text, "round_no": item.round_no}
+                       for item in events],
+        }
 
 
-async def _change_memory(session_id: str, memory_id: int, text: str | None, *, reindex: bool = False):
-    s = sessions.get(session_id)
-    if s is None:
-        raise HTTPException(404, detail={"code": "not_found", "message": "这段交谈不存在。"})
+@app.post("/session/afu-letter")
+def session_courier(req: CourierRequest):
+    with Session(get_engine()) as session:
+        save_id = find_save_id(session, req.session_id)
+    if save_id is None:
+        raise HTTPException(404, detail={"code": "save_not_found"})
     try:
-        async with gate.slot(session_id):
-            if reindex:
-                result = await run_in_threadpool(
-                    reindex_memory, get_engine(), str(s["player_id"]), memory_id)
-            elif text is None:
-                result = await run_in_threadpool(
-                    deactivate_memory, get_engine(), str(s["player_id"]), memory_id)
-            else:
-                result = await run_in_threadpool(
-                    edit_memory, get_engine(), str(s["player_id"]), memory_id, text)
-            # 展示历史保留，但旧原话不再进入下一轮短期上下文或摘要。
-            if not reindex:
-                s["context_from"] = len(s["history"])
-            return result
-    except MemoryControlError as exc:
-        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
-    except QueueFull as exc:
-        raise HTTPException(429, detail={"code": "busy", "message": BUSY_MESSAGE}) from exc
-    except QueueTimeout as exc:
-        raise HTTPException(503, detail={"code": "queue_timeout", "message": TIMEOUT_MESSAGE}) from exc
+        return courier_action(save_id, f"{req.request_id}:courier", req.operation)
+    except ActionConflict as exc:
+        raise HTTPException(409, detail={"code": "request_conflict", "message": str(exc)}) from exc
 
 
-@app.patch("/session/memories/{memory_id}")
-async def change_memory(memory_id: int, req: MemoryEditRequest):
-    return await _change_memory(req.session_id, memory_id, req.text)
+@app.get("/session/investigation")
+def session_investigation(session_id: str = Query(min_length=1, max_length=128)):
+    with Session(get_engine()) as session:
+        save_id = find_save_id(session, session_id)
+        if save_id is None:
+            return {"stage": 0, "letter_status": "not_sent", "commission_status": "unoffered",
+                    "introduced": False, "can_deliver": False, "has_pendant": False, "clues": []}
+        quest = quest_for(session, save_id)
+        promise = find_active(session, user_id=str(save_id), key="promise")
+        holder = session.scalar(select(InventoryItem.holder).where(
+            InventoryItem.save_id == save_id, InventoryItem.item_key == PENDANT, InventoryItem.quantity > 0,
+        ))
+        return {
+            "stage": quest.stage if quest else 0,
+            "letter_status": quest.letter_status if quest else "not_sent",
+            "commission_status": quest.commission_status if quest else "unoffered",
+            "introduced": apprentice_introduced(session, save_id),
+            "can_deliver": bool(quest and quest.letter_status == "not_sent" and is_letter_promise(promise)),
+            "has_pendant": holder == f"player:{save_id}",
+            "clues": [clue_view(clue) for clue in clues_for(session, save_id, include_retracted=True)],
+        }
 
 
-@app.delete("/session/memories/{memory_id}")
-async def disable_memory(memory_id: int, session_id: str):
-    return await _change_memory(session_id, memory_id, None)
+@app.get("/session/decisions")
+def session_decisions(session_id: str = Query(min_length=1, max_length=128),
+                      request_id: str | None = Query(None, min_length=1, max_length=64)):
+    with Session(get_engine()) as session:
+        save_id = find_save_id(session, session_id)
+        if save_id is None:
+            return []
+        query = select(TurnLog).where(TurnLog.player_id == save_id, TurnLog.request_id.is_not(None))
+        if request_id is not None:
+            query = query.where(TurnLog.request_id == request_id)
+        rows = session.scalars(query.order_by(TurnLog.id.desc()).limit(20))
+        return [{"request_id": row.request_id, "round_no": row.turn, "message": row.user_message, **row.decision}
+                for row in rows if row.decision is not None]
 
 
-@app.post("/session/memories/{memory_id}/reindex")
-async def retry_memory_index(memory_id: int, req: SessionRequest):
-    return await _change_memory(req.session_id, memory_id, None, reindex=True)
-
-
-@app.get("/session/metrics")
-def metrics(session_id: str):
-    s = sessions.get(session_id)
-    if s is None:
-        return {"started": False}
-    return {"started": True, **session_metrics(get_engine(), s["player_id"], runs.recent(200))}
+@app.get("/session/actions")
+def session_actions(session_id: str = Query(min_length=1, max_length=128)):
+    with Session(get_engine()) as session:
+        save_id = find_save_id(session, session_id)
+        if save_id is None:
+            return []
+        actions = session.scalars(
+            select(ActionReceipt).where(
+                ActionReceipt.save_id == save_id, ActionReceipt.name != CHAT_REQUEST,
+            )
+            .order_by(ActionReceipt.created_at.desc(), ActionReceipt.action_id).limit(20)
+        )
+        return [{"name": action.name, "result": action.result, "at": action.created_at} for action in actions]
 
 
 @app.get("/harness/runs")
@@ -220,7 +305,7 @@ def harness_runs(limit: int = 20):
 
 
 def _public_run(record: dict) -> dict:
-    # session_id 是当前本地演示的会话凭证，不能由全局运行列表公开。
+    # 会话 ID 可用于读取对话，不对外返回。
     payload = {key: value for key, value in record.items() if key not in ("session_id", "player_id")}
     if payload.get("error"):
         payload["error"] = payload["error"].split(":", 1)[0]
@@ -241,15 +326,22 @@ def _sse(event: str, payload: dict) -> str:
     return f"event: {event}\ndata: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
-async def _produce_turn(req: ChatRequest, s: dict, queue: asyncio.Queue, run) -> bool:
+async def _produce_turn(req: ChatRequest, save_id: int, queue: asyncio.Queue, run) -> bool:
     """跑一轮并推事件。成功返回 True；失败时自己推 error 事件并返回 False。"""
     reply = None
     try:
+        saved_reply = await run_in_threadpool(prepare_turn, save_id, req.request_id, req.message)
+        if saved_reply is not None:
+            run.mark_reply(saved_reply)
+            await queue.put(_sse("reply_done", {"reply": saved_reply, "replayed": True}))
+            await queue.put("data: [DONE]\n\n")
+            return True
+
+        key = conversation_key(req.session_id)
+        round_no, history = await run_in_threadpool(get_turn_context, save_id, key)
         parts = []
         async for event in graph_stream.astream(
-            {"player_id": s["player_id"], "user_message": req.message, "ablation": {},
-             "turn": 0, "round_no": len(s["history"]) // 2, "used_tools": [],
-             "history": _history_context(s)},
+            new_turn_state(save_id, req.message, round_no, history, request_id=req.request_id, conversation_key=key),
             stream_mode="custom",
             config={"callbacks": [run.recorder]},
         ):
@@ -259,21 +351,27 @@ async def _produce_turn(req: ChatRequest, s: dict, queue: asyncio.Queue, run) ->
                 run.mark_first_token()
                 parts.append(event["token"])
                 await queue.put(_sse("token", {"text": event["token"]}))
-            if "reply_done" in event:
+            if "reply_done" in event and reply is None:
                 reply = event["reply_done"]
+                await run_in_threadpool(save_reply, save_id, round_no, run.run_id,
+                                        req.message, reply, req.request_id, key)
                 run.mark_reply(reply)
-                s["history"].extend([f"玩家：{req.message}", f"老陈：{reply}"])
                 await queue.put(_sse("reply_done", {"reply": reply}))
         if reply is None:
             reply = "".join(parts)
+            await run_in_threadpool(save_reply, save_id, round_no, run.run_id,
+                                    req.message, reply, req.request_id, key)
             run.mark_reply(reply, timed=False)
-            s["history"].extend([f"玩家：{req.message}", f"老陈：{reply}"])
             await queue.put(_sse("reply_done", {"reply": reply}))
         await queue.put("data: [DONE]\n\n")
         return True
+    except ActionConflict as exc:
+        run.fail(exc)
+        await queue.put(_sse("error", {"phase": "conflict", "message": str(exc), "run_id": run.run_id}))
+        return False
     except Exception as exc:
         run.fail(exc)
-        logger.exception("流式交谈失败（run=%s, player=%s）", run.run_id, s["player_id"])
+        logger.exception("流式交谈失败（run=%s, player=%s）", run.run_id, save_id)
         await queue.put(_sse("error", {
             "phase": "saving" if run.reply_delivered else "reply",
             "message": "本轮交谈未能完成，请重新连接后核对记录。",
@@ -282,16 +380,16 @@ async def _produce_turn(req: ChatRequest, s: dict, queue: asyncio.Queue, run) ->
         return False
 
 
-async def _run_stream_turn(req: ChatRequest, s: dict, queue: asyncio.Queue, run=None) -> None:
-    run = run or new_run(req.session_id, "stream", player_id=s.get("player_id"))
+async def _run_stream_turn(req: ChatRequest, save_id: int, queue: asyncio.Queue, run=None) -> None:
+    run = run or new_run(req.session_id, "stream", player_id=save_id)
     try:
-        ahead = gate.pending(req.session_id)
+        ahead = gate.pending(str(save_id))
         if ahead:
             await queue.put(_sse("waiting", {"ahead": ahead}))
         # 同一会话按顺序执行，下一轮不会在上一轮记忆写完前开始检索。
-        async with gate.slot(req.session_id) as slot:
+        async with gate.slot(str(save_id)) as slot:
             run.queue_ms = slot.waited_ms
-            if await _produce_turn(req, s, queue, run):
+            if await _produce_turn(req, save_id, queue, run):
                 run.finish(OK)
     except QueueFull:
         run.finish(BUSY)
@@ -321,11 +419,11 @@ async def _run_stream_turn(req: ChatRequest, s: dict, queue: asyncio.Queue, run=
 
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest):
-    s = _get_session(req.session_id)
+    save_id = await run_in_threadpool(open_save, req.session_id)
     queue = asyncio.Queue()
-    run = new_run(req.session_id, "stream", player_id=s["player_id"])
+    run = new_run(req.session_id, "stream", player_id=save_id)
     # 页面刷新只断开事件读取，已经开始的记忆保存会继续完成。
-    task = asyncio.create_task(_run_stream_turn(req, s, queue, run))
+    task = asyncio.create_task(_run_stream_turn(req, save_id, queue, run))
     active_turns.add(task)
     task.add_done_callback(active_turns.discard)
 

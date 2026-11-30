@@ -16,21 +16,28 @@ with patch("dotenv.load_dotenv", return_value=False), patch.dict(os.environ, {
         from app import api
         from app.agent import graph
 
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
+
 from app.agent.harness import RunRegistry, TurnGate
+from app.world.models import Base, use_world_engine
+from app.world.sessions import open_save
 
 
 class StreamingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.patches = ExitStack()
         self.addCleanup(self.patches.close)
-        self.patches.enter_context(patch.dict(api.sessions, {}, clear=True))
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        self.patches.enter_context(use_world_engine(engine))
         self.patches.enter_context(patch.object(
             api, "gate", TurnGate(max_concurrency=4, per_session=2, wait_timeout=5)))
         self.patches.enter_context(patch.object(
             api, "runs", RunRegistry(capacity=50, path=None)))
         self.patches.enter_context(patch.object(api, "active_turns", set()))
-        self.session = {"player_id": 1, "history": []}
-        api.sessions["a"] = self.session
+        self.save_id = open_save("a")
 
     async def test_reply_done_arrives_before_memory_save_finishes(self):
         release = asyncio.Event()
@@ -41,7 +48,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                 await release.wait()
         queue = asyncio.Queue()
         with patch.object(api, "graph_stream", FakeGraph()):
-            task = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="你好"), self.session, queue))
+            task = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="你好"), self.save_id, queue))
             try:
                 self.assertIn("event: token", await asyncio.wait_for(queue.get(), 1))
                 self.assertIn("event: reply_done", await asyncio.wait_for(queue.get(), 1))
@@ -63,9 +70,9 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                     await release.wait()
         first, second = asyncio.Queue(), asyncio.Queue()
         with patch.object(api, "graph_stream", FakeGraph()):
-            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第一句"), self.session, first))
+            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第一句"), self.save_id, first))
             await asyncio.wait_for(first.get(), 1)
-            two = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第二句"), self.session, second))
+            two = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第二句"), self.save_id, second))
             try:
                 self.assertIn("event: waiting", await asyncio.wait_for(second.get(), 1))
                 self.assertEqual(len(calls), 1)
@@ -82,10 +89,10 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                 yield {"reply_done": "听见了。"}
                 if state["player_id"] == 1:
                     await release.wait()
-        other = {"player_id": 2, "history": []}
+        other = open_save("b")
         first, second = asyncio.Queue(), asyncio.Queue()
         with patch.object(api, "graph_stream", FakeGraph()):
-            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第一句"), self.session, first))
+            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第一句"), self.save_id, first))
             await asyncio.wait_for(first.get(), 1)
             try:
                 await asyncio.wait_for(api._run_stream_turn(api.ChatRequest(session_id="b", message="你好"), other, second), 1)
@@ -104,16 +111,16 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         first, second = asyncio.Queue(), asyncio.Queue()
         with patch.object(api, "gate", TurnGate(max_concurrency=4, per_session=1, wait_timeout=5)), \
                 patch.object(api, "graph_stream", FakeGraph()):
-            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第一句"), self.session, first))
+            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第一句"), self.save_id, first))
             await asyncio.wait_for(first.get(), 1)
             try:
-                await api._run_stream_turn(api.ChatRequest(session_id="a", message="第二句"), self.session, second)
+                await api._run_stream_turn(api.ChatRequest(session_id="a", message="第二句"), self.save_id, second)
             finally:
                 release.set()
                 await one
         events = [second.get_nowait() for _ in range(second.qsize())]
         self.assertTrue(any('"phase": "busy"' in event for event in events))
-        self.assertEqual(api.sessions["a"]["history"], ["玩家：第一句", "老陈：听见了。"])
+        self.assertEqual(api.history("a"), [{"who": "user", "text": "第一句"}, {"who": "npc", "text": "听见了。"}])
 
     async def test_waiting_too_long_is_reported(self):
         release = asyncio.Event()
@@ -124,11 +131,11 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         first, second = asyncio.Queue(), asyncio.Queue()
         with patch.object(api, "gate", TurnGate(max_concurrency=4, per_session=2, wait_timeout=0.05)), \
                 patch.object(api, "graph_stream", FakeGraph()):
-            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第一句"), self.session, first))
+            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="第一句"), self.save_id, first))
             await asyncio.wait_for(first.get(), 1)
             try:
                 await asyncio.wait_for(
-                    api._run_stream_turn(api.ChatRequest(session_id="a", message="第二句"), self.session, second), 2)
+                    api._run_stream_turn(api.ChatRequest(session_id="a", message="第二句"), self.save_id, second), 2)
             finally:
                 release.set()
                 await one
@@ -164,12 +171,12 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("internal details")
         queue = asyncio.Queue()
         with patch.object(api, "graph_stream", FakeGraph()), self.assertLogs("app.api", level="ERROR"):
-            await api._run_stream_turn(api.ChatRequest(session_id="a", message="你好"), self.session, queue)
+            await api._run_stream_turn(api.ChatRequest(session_id="a", message="你好"), self.save_id, queue)
         events = [queue.get_nowait() for _ in range(queue.qsize())]
         self.assertIn('"phase": "saving"', events[1])
         self.assertNotIn("internal details", events[1])
         self.assertNotIn("data: [DONE]\n\n", events)
-        self.assertEqual(self.session["history"], ["玩家：你好", "老陈：听见了。"])
+        self.assertEqual(api.history("a"), [{"who": "user", "text": "你好"}, {"who": "npc", "text": "听见了。"}])
 
     async def test_failed_turn_is_kept_in_the_run_registry(self):
         class FakeGraph:
@@ -178,7 +185,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("boom")
         queue = asyncio.Queue()
         with patch.object(api, "graph_stream", FakeGraph()), self.assertLogs("app.api", level="ERROR"):
-            await api._run_stream_turn(api.ChatRequest(session_id="a", message="你好"), self.session, queue)
+            await api._run_stream_turn(api.ChatRequest(session_id="a", message="你好"), self.save_id, queue)
         events = [queue.get_nowait() for _ in range(queue.qsize())]
         payload = [json.loads(event.split("data: ", 1)[1]) for event in events
                    if event and event.startswith("event: error")]
@@ -194,7 +201,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                 await release.wait()
         queue = asyncio.Queue()
         with patch.object(api, "graph_stream", FakeGraph()), patch.object(api.graph, "invoke", return_value={"npc_reply": "下一句回应"}) as invoke:
-            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="上一句"), self.session, queue))
+            one = asyncio.create_task(api._run_stream_turn(api.ChatRequest(session_id="a", message="上一句"), self.save_id, queue))
             await asyncio.wait_for(queue.get(), 1)
             two = asyncio.create_task(api.chat(api.ChatRequest(session_id="a", message="下一句")))
             try:

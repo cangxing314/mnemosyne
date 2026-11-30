@@ -1,11 +1,4 @@
-"""启动前初始化：建表 + 灌种子 + 索引 lore，三步都幂等。
-
-world.db 和 data/chroma 都在 .gitignore 里，克隆下来是空的，不跑这一步直接起服务会在
-search_lore 查到空 collection 时失败。加 --serve 则初始化完接着起 Web 服务。
-
-"要不要灌种子"看的是表里有没有数据，不是看文件在不在：容器第一次启动时 create_all
-已经建出空库文件了，看文件会误判。
-"""
+"""启动前迁移数据库、建立演示存档并索引 lore。"""
 
 import argparse
 import os
@@ -17,36 +10,29 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from dotenv import load_dotenv
-from sqlalchemy import select
+from openai import OpenAIError
 from sqlalchemy.orm import Session
 
 # override=True：以项目根 .env 为准，防系统里的旧环境变量压住它
 load_dotenv(override=True)
 
 from app.memory.vectorstore import index_lore
-from app.world.models import Player, Quest, get_engine
+from app.world.migrations import upgrade_database
+from app.world.models import get_engine
 from app.world.seed import seed
 
 
 def bootstrap() -> None:
-    """建表 → 空库灌种子 → lore 索引。三步都幂等。"""
-    engine = get_engine()          # 顺带建表，create_all 幂等
-
+    """更新数据库结构，建立演示存档，准备世界观索引。"""
+    engine = get_engine()
+    upgrade_database(engine)
     with Session(engine) as session:
-        has_player = session.execute(select(Player).limit(1)).first() is not None
-        has_quest = session.execute(select(Quest).limit(1)).first() is not None
+        seed(session)
 
-    if not has_player:
-        with Session(engine) as session:
-            seed(session)
-    elif not has_quest:
-        # 半初始化状态，只可能是手工改库留下的。这里不能 seed：
-        # seed 会先清表，把真实玩家一起冲掉。
-        print("[warn] 库里已有玩家但没有任务行，跳过 seed；需要重置请手动删库重来")
-    else:
-        print("[skip] 世界状态已存在，跳过 seed")
-
-    index_lore()                   # 内部幂等，collection 非空直接 return
+    try:
+        index_lore()
+    except (OpenAIError, OSError, ValueError, TypeError):
+        print("世界观向量暂未建立，使用文字匹配。")
 
 
 def serve() -> None:
@@ -57,9 +43,9 @@ def serve() -> None:
     host = os.getenv("MNEMOSYNE_HOST", "127.0.0.1")
     # 走 sys.executable -m uvicorn 而不是直接调 uvicorn：前者不依赖 PATH，
     # 虚拟环境装出来的 uvicorn.exe 不一定在 PATH 上。
+    os.environ.setdefault("MNEMOSYNE_INDEX_WORKER", "embedded")
     cmd = [sys.executable, "-m", "uvicorn", "app.api:app", "--host", host, "--port", port]
-    # 单 worker：sessions 是 app/api.py 的进程内字典，多 worker 会让同一 session_id
-    # 落到不同进程、历史互相看不见，光改 --workers 数字没用。
+    # 每轮的排队仍由当前进程控制，服务以单 worker 启动。
     browse_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     print("[serve] 打开浏览器访问  http://%s:%s" % (browse_host, port), flush=True)
 

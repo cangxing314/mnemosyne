@@ -1,92 +1,118 @@
-"""记忆的写入与查询。
+"""记忆版本和索引任务在同一事务中提交。"""
 
-session 由调用方传入，这样评测跑批能换到沙盒库上，同一套函数两处都用。
-"""
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.memory.models import Memory
+from app.memory.models import Memory, MemoryEvent, MemoryIndex
+from app.world.actions import lock_save
+from app.world.models import get_engine
+
+
+def queue_index(session: Session, memory_id: int) -> None:
+    session.add(MemoryIndex(
+        memory_id=memory_id, state="pending", available_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    ))
 
 
 def add_memory(
-    session: Session,
-    *,
-    user_id: str,
-    kind: str,
-    key: str,
-    content_raw: str,
-    importance: int = 5,
-    source_turn: int = 0,
-    entities: list[str] | None = None,
+    session: Session, *, user_id: str, kind: str, key: str, content_raw: str,
+    importance: int = 5, source_turn: int = 0, entities: list[str] | None = None,
 ) -> Memory:
-    """插入一条新记忆并返回。
-
-    `*` 之后强制关键字传参——kind / key / content_raw 都是字符串，按位置传容易串位。
-    version / is_active / superseded_by 由 supersede 内部维护，不收参数。
-    """
-    memory = Memory(
-        user_id=user_id,
-        kind=kind,
-        key=key,
-        content_raw=content_raw,
-        importance=importance,
-        source_turn=source_turn,
-        entities=entities if entities is not None else [],
-    )
-    session.add(memory)
-    session.commit()
-    session.refresh(memory)
-    return memory
-
-
-def find_active(session: Session, *, user_id: str, key: str) -> Memory | None:
-    """查某玩家某 key 的当前生效记忆，没有则 None。给 supersede 判断要不要沉底用。"""
-    return session.execute(
-        select(Memory).where(
-            Memory.user_id == user_id,
-            Memory.key == key,
-            Memory.is_active == True,  # noqa: E712
-        )
-    ).scalar_one_or_none()
-
-
-def list_active(session: Session, user_id: str) -> list[Memory]:
-    """查某玩家的全部生效记忆（面查）。主要给测试核对沉底结果用。"""
-    return session.execute(
-        select(Memory).where(
-            Memory.user_id == user_id,
-            Memory.is_active == True,  # noqa: E712
-        )
-    ).scalars().all()
-
-
-def supersede(session: Session, *, user_id: str, key: str,
-              content_raw: str, kind: str = "episodic",
-              importance: int = 5, source_turn: int = 0,
-              entities: list[str] | None = None) -> Memory:
-    """插入同 key 的新事实，旧那条自动沉底。
-
-    新建时 version 取默认 1，只有发生覆盖才改成旧版 +1。
-    """
+    memory = Memory(user_id=user_id, kind=kind, key=key, content_raw=content_raw,
+                    importance=importance, source_turn=source_turn, entities=list(entities or []))
     try:
-        old = find_active(session, user_id=user_id, key=key)
-        new = Memory(
-            user_id=user_id, kind=kind, key=key, content_raw=content_raw,
-            importance=importance, source_turn=source_turn,
-            entities=list(entities) if entities is not None else [],
-            version=old.version + 1 if old is not None else 1,
-        )
-        session.add(new)
-        # flush 取得新 id，但不提交；新版本和旧版本失效必须一起生效。
+        session.add(memory)
         session.flush()
-        if old is not None:
-            old.is_active = False
-            old.superseded_by = new.id
+        queue_index(session, memory.id)
         session.commit()
     except Exception:
         session.rollback()
         raise
+    return memory
+
+
+def find_active(session: Session, *, user_id: str, key: str) -> Memory | None:
+    return session.scalar(select(Memory).where(
+        Memory.user_id == user_id, Memory.key == key, Memory.is_active.is_(True),
+    ).order_by(Memory.id.desc()).limit(1))
+
+
+def list_active(session: Session, user_id: str) -> list[Memory]:
+    return list(session.scalars(select(Memory).where(
+        Memory.user_id == user_id, Memory.is_active.is_(True),
+    )))
+
+
+def _retire(session: Session, memory: Memory) -> None:
+    memory.is_active = False
+    job = session.get(MemoryIndex, memory.id, with_for_update=True)
+    if job is not None:
+        job.state = "obsolete"
+        job.lease_token = None
+        job.embedding = None
+
+
+def _replace(session: Session, *, user_id: str, key: str, content_raw: str,
+             kind: str = "episodic", importance: int = 5, source_turn: int = 0,
+             entities: list[str] | None = None, source_event_id: int | None = None,
+             source_quote: str | None = None) -> Memory:
+    records = select(Memory).where(Memory.user_id == user_id, Memory.key == key)
+    if source_event_id is not None:
+        recorded = session.scalar(records.where(Memory.source_event_id == source_event_id))
+        if recorded is not None:
+            return recorded
+    old = session.scalar(records.order_by(Memory.id.desc()).limit(1))
+    if old is not None and old.is_active:
+        if old.content_raw == content_raw and old.kind == kind:
+            return old
+        if source_event_id and old.source_event_id and old.source_event_id > source_event_id:
+            return old
+    new = Memory(
+        user_id=user_id, key=key, content_raw=content_raw, kind=kind, importance=importance,
+        source_turn=source_turn, entities=list(entities or []), version=old.version + 1 if old else 1,
+        source_event_id=source_event_id, source_quote=source_quote,
+    )
+    session.add(new)
+    session.flush()
+    queue_index(session, new.id)
+    if old is not None:
+        _retire(session, old)
+        old.superseded_by = new.id
+        if kind != "summary":
+            summary = find_active(session, user_id=user_id, key="summary")
+            if summary is not None:
+                _retire(session, summary)
     return new
 
 
+def supersede(session: Session, *, user_id: str, key: str, content_raw: str,
+              kind: str = "episodic", importance: int = 5, source_turn: int = 0,
+              entities: list[str] | None = None) -> Memory:
+    """提交一次记忆更新，保留调用方独立使用存储层的入口。"""
+    try:
+        result = _replace(session, user_id=user_id, key=key, content_raw=content_raw, kind=kind,
+                          importance=importance, source_turn=source_turn, entities=entities)
+        session.commit()
+        return result
+    except Exception:
+        session.rollback()
+        raise
+
+
+def save_facts(save_id: int, source_event_id: int | None, facts: list[dict]) -> None:
+    if source_event_id is None or not facts:
+        return
+    with Session(get_engine()) as session, session.begin():
+        if not lock_save(session, save_id):
+            return
+        event = session.get(MemoryEvent, source_event_id)
+        if event is None or event.save_id != save_id or event.kind != "player_turn":
+            return
+        for fact in facts:
+            quote = fact.get("source_quote")
+            if fact["kind"] != "summary" and (not quote or quote not in event.text):
+                continue
+            _replace(session, user_id=str(save_id), source_event_id=event.id,
+                     source_turn=event.round_no or 0, **fact)

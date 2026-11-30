@@ -52,8 +52,8 @@ flowchart TB
     end
 
     subgraph MEM["记忆层"]
-        DB[("SQLite · world.db<br/>玩家 / 物品 / 任务 / 记忆表")]
-        VEC[("Chroma 向量库<br/>玩家记忆 + 28 条 lore")]
+        DB[("PostgreSQL<br/>玩家 / 存档 / 会话 / 物品 / 任务 / 记忆")]
+        VEC[("玩家记忆向量 pgvector<br/>世界观索引 Chroma")]
     end
 
     subgraph EXT["外部模型"]
@@ -206,7 +206,8 @@ cp .env.example .env
 | `MNEMOSYNE_RUNS_KEPT` | 可选 | `200` | 进程内保留多少轮运行记录 |
 | `MNEMOSYNE_RUN_LOG` | 可选 | `data/runs.jsonl` | 运行记录追加文件；置空则只留内存 |
 | `MNEMOSYNE_HARNESS_API` | 可选 | `1` | 设为 `0` 关闭 `/harness/runs` 接口 |
-| `MNEMOSYNE_DB` | 可选 | `data/world.db` | SQLite 存档路径 |
+| `MNEMOSYNE_DATABASE_URL` | 可选 | Compose 提供 | PostgreSQL 连接地址 |
+| `MNEMOSYNE_DB` | 可选 | `data/world-v2.db` | 本地备用 SQLite 库路径 |
 | `MNEMOSYNE_HOST` | 可选 | `127.0.0.1` | 服务监听地址（容器里由 compose 设 `0.0.0.0`） |
 | `PORT` | 可选 | `8000` | 服务监听端口 |
 | `ZHIPU_API_KEY` | 可选 | — | **仅**连通性探测脚本 `scripts/ping_models.py` / `ping_toolcall.py` 用，跑主流程不需要 |
@@ -221,7 +222,7 @@ python -m venv .venv
 .venv/bin/python       -m pip install -e . -i https://pypi.tuna.tsinghua.edu.cn/simple   # macOS / Linux
 ```
 
-（已装 [uv](https://docs.astral.sh/uv/) 可直接 `uv sync`。）
+（已装 [uv](https://docs.astral.sh/uv/) 可运行 `uv sync --no-install-project`，再从仓库根目录启动。）
 
 ### 3. 起服务（一条命令）
 
@@ -232,8 +233,8 @@ python -m venv .venv
 
 这条命令会**先初始化、再起 Web 服务**，初始化三步全部幂等，重复跑无害：
 
-1. 建表
-2. 空库灌种子数据（1 个演示玩家 / 10 件物品 / 1 个任务）
+1. 执行数据库迁移
+2. 建立演示存档（1 个演示玩家 / 10 件物品 / 1 个任务）
 3. 把 28 条世界观设定索引进向量库
 
 > **必须先初始化**：数据库与向量库被 `.gitignore` 排除，克隆后不存在。直接 `uvicorn` 会因检索不到向量库而启动失败。
@@ -392,8 +393,8 @@ mnemosyne/
 | | |
 |---|---|
 | Agent 编排 | LangGraph（五节点状态机 + 条件边 + ReAct 回环） |
-| 存档 | SQLite + `langgraph-checkpoint-sqlite` |
-| 记忆检索 | Chroma（向量）+ SQLAlchemy 2.0（结构化） |
+| 存档 | PostgreSQL + SQLAlchemy + Alembic，本地可用 SQLite |
+| 记忆检索 | PostgreSQL + pgvector（玩家记忆），Chroma（世界观） |
 | Web | FastAPI + SSE 流式 |
 | 大脑模型 | 默认 `deepseek-flash`，可用环境变量换任意 OpenAI 兼容端点 |
 | 评测 | 自建跑批器 + LLM Judge + Cohen's κ 校准 |
@@ -402,7 +403,78 @@ mnemosyne/
 
 ---
 
+## 持久化存档
+
+Compose 启动 PostgreSQL。网页首次发消息时，后端在同一事务里建立浏览器会话、玩家、背包和「寻找阿福」任务。浏览器保留会话标识，刷新或服务重启后可以恢复已收到的对话及存档。使用两个独立浏览器环境可以分别试玩。通过 `/session/state?session_id=…` 可以查看存档的任务阶段和玩家背包。
+
+```powershell
+docker compose up -d --build
+docker compose restart mnemosyne
+```
+
+本地运行可用 `MNEMOSYNE_DATABASE_URL` 连接 PostgreSQL。省略时使用 `data/world-v2.db`，方便在同一个进程中试玩。安装依赖后，通过 `scripts/bootstrap.py --serve` 启动，启动时会执行 Alembic 迁移。
+
+v1 的 `data/world.db` 用于历史回放。v1 的浏览器与玩家映射只存于运行进程，旧网页标识从 v2 首次发消息开始建立独立存档。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/replay.py --legacy-db data/world.db --player-id 1
+```
+
+## 铜牌交付与请求重试
+
+老陈在已有调查方向时提出委托。玩家明确接受后，后端在同一事务里更新背包、将任务推进到阶段 3，并记录动作回执。交付前撤回时，铜牌留在老陈手里。交付后可以另行确认归还。
+
+`POST /chat` 和 `POST /chat/stream` 接受 `request_id`。重试时沿用原标识及原消息；改成另一条消息时使用新标识。可以通过 `GET /session/actions?session_id=…` 查看该存档最近 20 条动作回执。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/eval_runner.py --only D6v2 --repeat 1 --out data/reports/d6-v2.json
+```
+
+D6v2 从阶段 2 开始，查两轮台词、铜牌持有人、任务阶段和回执。旧 D6 的一轮跑批以历史报告为准。
+
+## 长期记忆来源和索引恢复
+
+玩家原话、来访和铜牌交付记录在事件表。反思写事实时附上玩家本轮原话的连续片段。玩家改口时，同一主题的新版本生效，旧版本和来源留在记录里。事实与待索引任务一起提交。
+
+Compose 用 PostgreSQL 的 pgvector 保存玩家记忆向量，由 `memory-index` 服务领取并处理任务。本地 `scripts/bootstrap.py --serve` 会启动后台任务。向量暂不可用时，老陈仍可按原文匹配，查到已保存的生效记忆。任务会退避重试，超出上限后可手动重排。连接自备 PostgreSQL 时，实例需要安装 pgvector 扩展，迁移会在数据库内启用它。
+
+- `POST /session/followup` 接收已有的 `session_id`，返回同一存档的新对话标识。新对话从空白聊天开始，仍可召回同一玩家的长期记忆。
+- `GET /session/memory?session_id=…` 查看新旧版本、原话、来访及交付事件和当前索引状态。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/memory_index_worker.py --once --retry-failed
+```
+
+## 寻找阿福的证据与决策
+
+有关阿福的传闻、目击和孙六回信用不同类型保存。传闻按来源和要点去重，可以开启调查。有辨认依据的目击或经过工具核对的回信才支持调查方向。玩家认错后，旧记录保留，并按剩余有效线索重新计算阶段。
+
+召回送信约定后，老陈通过工具查实际游戏进度，决定提醒送信、索要回信或核对信件。委托提议、交付和拒绝都按回执生成关键台词。
+
+- `POST /session/afu-letter` 使用当前 `session_id`，由游戏发出 `deliver` 或 `bring_back` 操作。
+- `GET /session/investigation?session_id=…` 查看线索来源、纠正状态和送信进度。
+- `GET /session/decisions?session_id=…&request_id=…` 查看本轮召回的候选、工具实际引用的记忆、核对结果及回复类型。
+
+新版 C2、D2 和 D3 按上述证据规则评测。历史跑分对应原版场景和原判据。
+
+自由调查默认把目击、转述和更正分成带原话的条目。一轮可以记下多条，另开对话后仍可针对同一存档的有效条目改口。转述里的去向留作待查线索。回信核对与铜牌交付仍以游戏记录和委托回执为准。
+
+用同一批输入检查自由调查和之前的关键词校验。两组共用对话图和世界状态，区别在于线索工具。D7v2 对比混合线索和跨会话撤回，D8v2 对比一段自然表达的目击。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/eval_runner.py --only D7v2,D8v2 --repeat 1 --out data/reports/investigation-semantic.json
+.\.venv\Scripts\python.exe scripts/eval_runner.py --only D7v2,D8v2 --repeat 1 --ablation investigation_keywords --out data/reports/investigation-keywords.json
+```
+
+### 网页试玩「寻找阿福」
+
+进店后，从「炉边的线索」观察墙上的护手，点「问问这副护手」听老陈说起学徒。答应给孙六送信后，去街口交信、取回信，再回铁匠铺请老陈核对。拿到有效调查方向后，接受老陈的委托，铜牌会出现在随身物品里。
+
+「查看手记」里可看线索来源和决策回执。「另开对话」从空白聊天开始，沿用这份存档的任务、物品和长期记忆。
+
 ## 复现评测
+
+网页、CLI 和默认评测共用一套轮次配置。老陈先按本轮输入检索该玩家最多 5 条生效记忆，综合语义相似度、时间衰减和重要性排序。向量暂不可用时，在最近的生效记忆中按文字匹配。新评测报告记录本次实际使用的配置，每次场景运行从独立的种子世界和空白玩家索引开始。
 
 ```bash
 # 全量：27 场景 × 3 次（REPEAT=3），结果落 data/reports/baseline_<日期>_<时分>.json
@@ -411,8 +483,10 @@ mnemosyne/
 # 只跑指定场景（抽查用）
 .venv/Scripts/python.exe scripts/eval_runner.py --only E3,E4,E7,A1
 
-# 消融矩阵：5 个配置逐个拨开关
-#   ⚠️ 必须串行——5 格共用一份全局向量库和沙盒目录，并行会互相污染
+# 复查历史面查策略，输出到独立报告
+.venv/Scripts/python.exe scripts/eval_runner.py --ablation direct --out data/reports/direct.json
+
+# 消融矩阵：5 个配置逐个拨开关，沿用已有结果时支持续跑
 .venv/Scripts/python.exe scripts/_grid_run.py
 
 # 跨模型对比（需要 DASHSCOPE_API_KEY 当网关）

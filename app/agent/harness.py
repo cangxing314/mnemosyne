@@ -102,7 +102,7 @@ class RunRecord:
     def mark_reply(self, reply: str, *, timed: bool = True) -> None:
         with self._lock:
             self.reply = reply or ""
-            # 非流式 invoke 返回时反思也已结束，不能据此伪造回复/保存分段。
+            # 非流式返回时保存也已结束，无法拆分耗时。
             if self.mode == "stream" and timed and self._reply_clock is None:
                 self._reply_clock = time.perf_counter()
                 self.reply_ms = int((self._reply_clock - self._clock) * 1000)

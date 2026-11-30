@@ -18,8 +18,8 @@ with patch("dotenv.load_dotenv", return_value=False), patch.dict(os.environ, {
 }):
     from app.agent import graph
 
-from app.memory.models import Memory
-from app.world.models import Base, Player, Relationship, TurnLog
+from app.memory.models import Memory, MemoryIndex
+from app.world.models import Base, Player, Relationship, Save, TurnLog, use_world_engine
 
 
 def response(text):
@@ -41,24 +41,26 @@ class ReflectTests(unittest.TestCase):
         with Session(self.engine) as session:
             player = Player(name="测试玩家")
             session.add(player)
+            session.flush()
+            session.add(Save(id=player.id))
             session.commit()
             self.player_id = player.id
         for target in ("app.agent.graph.get_engine", "app.agent.trace.get_engine",
                        "app.world.state.get_engine"):
             self.patches.enter_context(patch(target, return_value=self.engine))
-        self.index = self.patches.enter_context(patch("app.agent.graph.index_memory"))
+        self.patches.enter_context(use_world_engine(self.engine))
         self.client = self.patches.enter_context(patch("app.agent.graph.client"))
         self.client.chat.completions.create.return_value = response("[]")
         self.state = {
             "player_id": self.player_id,
-            "user_message": "我来帮忙",
+            "user_message": "我叫阿明，我来帮忙",
             "npc_reply": "那就帮我拉风箱吧。",
             "round_no": 0,
             "used_tools": ["get_world_state"],
             "llm_ms": 20,
             "llm_tokens": 30,
         }
-        self.fact = {"key": "name", "kind": "semantic", "content_raw": "玩家叫阿明"}
+        self.fact = {"key": "name", "kind": "semantic", "content_raw": "玩家叫阿明", "source_quote": "我叫阿明"}
 
     def assert_turn(self, facts, tokens=37):
         with Session(self.engine) as session:
@@ -78,18 +80,28 @@ class ReflectTests(unittest.TestCase):
                 self.assertEqual(memory.key, fact["key"])
                 self.assertEqual(memory.kind, fact["kind"])
                 self.assertEqual(memory.content_raw, fact["content_raw"])
+                self.assertEqual(memory.source_quote, fact["source_quote"])
+                self.assertIsNotNone(memory.source_event_id)
+                self.assertEqual(session.get(MemoryIndex, memory.id).state, "pending")
 
-    def test_valid_fact_is_saved_and_indexed(self):
+    def test_valid_fact_is_saved_and_queued(self):
         self.client.chat.completions.create.return_value = response(json.dumps([self.fact]))
         result = graph.reflect(self.state)
         self.assert_turn([self.fact])
-        self.index.assert_called_once()
         self.assertEqual(result["llm_tokens"], 37)
 
     def test_empty_list_still_updates_trust_and_logs(self):
         graph.reflect(self.state)
         self.assert_turn([])
-        self.index.assert_not_called()
+
+    def test_unverifiable_quote_does_not_write_fact_or_job(self):
+        forged = dict(self.fact, source_quote="老陈说玩家叫阿明")
+        self.client.chat.completions.create.return_value = response(json.dumps([forged]))
+        with self.assertLogs(graph.__name__, level="WARNING"):
+            graph.reflect(self.state)
+        self.assert_turn([])
+        with Session(self.engine) as session:
+            self.assertIsNone(session.scalar(select(MemoryIndex)))
 
     def test_fenced_json_is_accepted(self):
         text = "结果如下：\n```json\n" + json.dumps([self.fact]) + "\n```"
@@ -108,7 +120,6 @@ class ReflectTests(unittest.TestCase):
         with self.assertLogs(graph.__name__, level="WARNING"):
             graph.reflect(self.state)
         self.assert_turn([])
-        self.index.assert_not_called()
 
     def test_null_is_rejected(self):
         self.client.chat.completions.create.return_value = response("null")
@@ -132,7 +143,6 @@ class ReflectTests(unittest.TestCase):
         with self.assertLogs(graph.__name__, level="WARNING"):
             graph.reflect(self.state)
         self.assert_turn([self.fact])
-        self.index.assert_called_once()
 
     def test_timeout_still_updates_trust_and_logs(self):
         self.client.chat.completions.create.side_effect = APITimeoutError(
@@ -141,7 +151,6 @@ class ReflectTests(unittest.TestCase):
             result = graph.reflect(self.state)
         self.assert_turn([], tokens=30)
         self.assertEqual(result["llm_tokens"], 30)
-        self.index.assert_not_called()
 
     def test_failed_request_time_is_counted(self):
         self.client.chat.completions.create.side_effect = APITimeoutError(
@@ -178,7 +187,6 @@ class ReflectTests(unittest.TestCase):
             self.assertTrue(summary.is_active)
             self.assertEqual(summary.version, 1)
             self.assertEqual(len(session.scalars(select(TurnLog)).all()), 1)
-        self.index.assert_not_called()
 
     def test_summary_success_saves_text_and_counts_usage(self):
         self.state["round_no"] = 4
@@ -196,14 +204,12 @@ class ReflectTests(unittest.TestCase):
             self.assertEqual(row.latency_ms, 770)
             self.assertEqual(session.scalar(select(Relationship.trust)), 1)
         self.assertEqual(result, {"llm_ms": 770, "llm_tokens": 44})
-        self.index.assert_called_once()
 
     def test_disabled_reflection_still_updates_trust_and_logs(self):
         self.state.update(ablation={"reflection": False}, round_no=4)
         graph.reflect(self.state)
         self.assert_turn([], tokens=30)
         self.client.chat.completions.create.assert_not_called()
-        self.index.assert_not_called()
 
     def test_programming_errors_are_not_silenced(self):
         self.client.chat.completions.create.side_effect = RuntimeError("unexpected")

@@ -32,9 +32,9 @@ ENV HTTP_PROXY= HTTPS_PROXY= http_proxy= https_proxy= NO_PROXY=pypi.tuna.tsinghu
 WORKDIR /app
 
 # 依赖版本与 pyproject.toml 一致（.venv 实测版本）；装包走清华源，国内构建不被墙
-RUN pip install -i https://pypi.tuna.tsinghua.edu.cn/simple openai==3.8.0 python-dotenv==1.2.3 sqlalchemy==2.0.52 langgraph==1.2.11 langgraph-checkpoint-sqlite==3.1.1 chromadb==1.5.9 fastapi==0.141.1 uvicorn==0.52.4 langchain-core==1.6.2 langchain-openai==1.6.1
+RUN pip install -i https://pypi.tuna.tsinghua.edu.cn/simple openai==3.8.0 python-dotenv==1.2.3 sqlalchemy==2.0.52 alembic==1.20.1 psycopg[binary]==3.3.9 langgraph==1.2.11 langgraph-checkpoint-sqlite==3.1.1 chromadb==1.5.9 fastapi==0.141.1 uvicorn==0.52.4 langchain-core==1.6.2 langchain-openai==1.6.1
 
-# 数据目录必须存在：SQLite 不会自动建目录（sqlite:///data/world.db 会直接报错）。
+# 数据目录供 Chroma、运行记录和本地备用 SQLite 使用。
 # 这里建空目录，真正的库文件由下面的 bootstrap 生成；compose 会把它挂成数据卷。
 RUN mkdir -p /app/data
 
@@ -44,7 +44,7 @@ RUN mkdir -p /app/data
 COPY app/ ./app/
 COPY static/ ./static/
 COPY main.py ./
-COPY scripts/bootstrap.py ./scripts/bootstrap.py
+COPY scripts/bootstrap.py scripts/memory_index_worker.py ./scripts/
 
 EXPOSE 8000
 

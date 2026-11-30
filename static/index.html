@@ -27,7 +27,6 @@
     </a>
     <div class="header-location"><svg class="icon"><use href="#pin"/></svg>王国北境<span>/</span>铁溪镇<span>/</span><strong>老陈铁匠铺</strong></div>
     <div class="header-actions">
-      <button class="quiet-button" id="metricsBtn">交谈统计</button>
       <span class="connection" id="connection"><i></i><span id="connectionText">正在连接</span></span>
       <button class="icon-button journal-toggle" id="journalToggle" aria-label="打开旅途手记" aria-expanded="false" aria-controls="journal"><svg class="icon"><use href="#book"/></svg></button>
       <button class="quiet-button" id="resetBtn"><svg class="icon"><use href="#plus"/></svg><span>新的旅人</span></button>
@@ -52,6 +51,18 @@
 
     <section class="chat-panel" aria-label="与老陈交谈">
       <div class="chat-heading"><div><span class="eyebrow">ENCOUNTER 01</span><h2>炉火边的交谈<span class="small-dot"></span></h2></div><span class="turn-label">已交谈 <b id="turnCount">0</b> 轮</span></div>
+      <section class="quest-tracker" aria-labelledby="questTitle">
+        <div class="quest-heading">
+          <h3 id="questTitle">炉边的线索</h3>
+          <span class="quest-stage" id="questStage" hidden></span>
+        </div>
+        <p class="quest-hint" id="questHint" aria-live="polite">炉边的木钉上挂着一副小号皮护手，掌心那层皮磨得发亮。</p>
+        <div class="quest-actions">
+          <button class="quest-action" id="questAction" type="button" disabled>问问这副护手</button>
+          <button class="quest-link" id="questPause" type="button" hidden>先缓一缓</button>
+          <button class="quest-link" id="questJournal" type="button" aria-controls="journal">查看手记</button>
+        </div>
+      </section>
       <div class="chat-scroll" id="chatScroll">
         <details class="prologue" id="prologue" open>
           <summary><span class="chapter-line"></span>故事，从这里开始<span class="prologue-toggle">收起</span></summary>
@@ -86,38 +97,40 @@
         <div class="trust-track" id="trustTrack" role="meter" aria-label="老陈对你的信任" aria-valuemin="-10" aria-valuemax="10" aria-valuenow="0"><span id="trustBar"></span><i></i></div>
         <p class="section-caption" id="trustCaption">交谈与行动，会慢慢改变他的态度。</p>
       </section>
+      <section class="journal-section possessions" aria-labelledby="possessionsHeading">
+        <h3 class="section-label" id="possessionsHeading">随身物品</h3>
+        <div id="itemList" class="item-list"><p class="section-caption">你两手空空地走进了店里。</p></div>
+      </section>
+      <section class="journal-section investigation-section" aria-labelledby="clueHeading">
+        <h3 class="section-label" id="clueHeading" tabindex="-1">调查线索</h3>
+        <ul class="clue-list" id="clueList"><li class="section-caption">老陈还没记下线索。</li></ul>
+        <details class="decision-log" id="decisionLog">
+          <summary>查看决策记录</summary>
+          <div id="decisionList" tabindex="0" aria-label="近期决策" aria-live="polite"></div>
+        </details>
+        <button class="quest-link followup-button" id="followupBtn" type="button" disabled>另开对话</button>
+      </section>
       <section class="journal-section memory-section">
         <div class="section-label"><span>他记住的事</span><span class="count-badge" id="memoryCount">0</span></div>
-        <button class="quiet-button memory-manage" id="manageMemoryBtn">查看与修正</button>
         <div id="memoryList" class="memory-list"><div class="empty-note"><svg class="icon"><use href="#spark"/></svg><p>故事才刚刚开始</p><span>告诉他你的名字，<br>或留下一句约定。</span></div></div>
         <p class="sync-note" id="syncNote">交谈结束后，手记会自动更新。</p>
       </section>
-      <section class="journal-section possessions"><div class="section-label"><span>随身物品</span><span class="section-number">03</span></div><div id="itemList" class="item-list"><p class="section-caption">你两手空空地走进了店里。</p></div></section>
       <div class="journal-footer"><span class="small-dot"></span>每一次相遇，都留下痕迹。<span class="footer-flourish">⌁</span></div>
     </aside>
   </main>
   <footer class="page-footer"><span>MNEMOSYNE</span><span>炉火不熄，故事未完。</span><span>NPC · LONG-TERM MEMORY</span></footer>
   <div class="journal-backdrop" id="journalBackdrop" hidden></div>
 
+  <dialog id="courierDialog" class="reset-dialog courier-dialog" aria-labelledby="courierTitle">
+    <div class="courier-location"><svg class="icon"><use href="#pin"/></svg>铁溪镇街口</div>
+    <h2 id="courierTitle">货郎孙六</h2>
+    <p id="courierText" aria-live="polite"></p>
+    <p class="courier-error" id="courierError" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button class="quiet-button" id="courierClose" type="button">回铁匠铺</button>
+      <button class="send-button" id="courierAction" type="button">把信交给孙六</button>
+    </div>
+  </dialog>
   <dialog id="resetDialog" class="reset-dialog" aria-labelledby="resetTitle"><div class="dialog-symbol"><svg class="icon"><use href="#anvil"/></svg></div><h2 id="resetTitle">另一位旅人，另一段故事</h2><p>老陈会把你当作第一次进店的生面孔。当前对话会保留在原会话中。</p><div class="dialog-actions"><button class="quiet-button" id="cancelReset">继续这段交谈</button><button class="send-button" id="confirmReset">以新的身份进店</button></div></dialog>
-  <dialog id="memoryDialog" class="work-dialog" aria-labelledby="memoryTitle">
-    <div class="work-dialog-heading"><div><span class="eyebrow">MEMORY</span><h2 id="memoryTitle">让记忆更准确</h2></div><button class="icon-button" id="closeMemoryBtn" aria-label="关闭记忆管理">×</button></div>
-    <p class="work-caption">修正或停用他记住的事实。操作后会重置后续对话的短期上下文，原聊天记录仍会保留；停用不等于删除历史。</p>
-    <p class="work-status" id="memoryStatus" role="status" aria-live="polite"></p>
-    <div id="managedMemories" class="managed-memories"></div>
-    <form id="memoryEditForm" class="memory-edit-form" hidden>
-      <label for="memoryText">修正后的事实</label><textarea id="memoryText" maxlength="2000" rows="3" required></textarea>
-      <div class="dialog-actions"><button type="button" class="quiet-button" id="cancelMemoryEdit">取消</button><button type="submit" class="send-button" id="saveMemoryBtn">保存修正</button></div>
-    </form>
-    <div class="memory-disable-confirm" id="memoryDisableConfirm" hidden><p>停用后不再将这条事实作为有效记忆。原对话和历史版本仍会保留。</p><div class="dialog-actions"><button class="quiet-button" id="cancelMemoryDisable">取消</button><button class="send-button" id="confirmMemoryDisable">停用这条记忆</button></div></div>
-    <p class="work-caption">交谈和记忆保存进行中时，请先等本轮结束再修改。事实修正不调用聊天模型，向量更新可能调用一次 embedding。</p>
-  </dialog>
-  <dialog id="metricsDialog" class="work-dialog metrics-dialog" aria-labelledby="metricsTitle">
-    <div class="work-dialog-heading"><div><span class="eyebrow">THIS CONVERSATION</span><h2 id="metricsTitle">交谈统计</h2></div><button class="icon-button" id="closeMetricsBtn" aria-label="关闭交谈统计">×</button></div>
-    <p class="work-caption">当前旅人的记录。耗时由服务端采集，不代表浏览器实际显示时间；没有记录的指标显示为“暂无”。</p>
-    <p class="work-status" id="metricsStatus" role="status" aria-live="polite"></p>
-    <div id="metricsContent"></div>
-    <div class="dialog-actions"><button class="quiet-button" id="refreshMetricsBtn">刷新统计</button></div>
-  </dialog>
 </body>
 </html>

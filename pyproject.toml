@@ -10,6 +10,8 @@ dependencies = [
     "openai>=3.8.0",
     "python-dotenv>=1.2.3",
     "sqlalchemy>=2.0.52",
+    "alembic==1.20.1",
+    "psycopg[binary]==3.3.9",
     "langgraph>=0.4.0",
     "langgraph-checkpoint-sqlite>=2.0.0",
     # Web 版依赖：fastapi / uvicorn / chromadb（bootstrap 与镜像都需要）。

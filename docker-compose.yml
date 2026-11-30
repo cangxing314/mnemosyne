@@ -9,7 +9,24 @@
 #   （系统开了 HTTP 代理的话别用 localhost——可能不在代理绕过列表里，用 127.0.0.1 直连）
 
 services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: mnemosyne
+      POSTGRES_USER: mnemosyne
+      POSTGRES_PASSWORD: "${MNEMOSYNE_POSTGRES_PASSWORD:-mnemosyne-dev}"
+    volumes:
+      - mnemosyne-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mnemosyne", "-d", "mnemosyne"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   mnemosyne:
+    depends_on:
+      postgres:
+        condition: service_healthy
     build: .
     image: mnemosyne:latest
     container_name: mnemosyne
@@ -37,8 +54,10 @@ services:
     environment:
       # 容器必须绑 0.0.0.0（所有网卡），否则宿主机的 127.0.0.1:8000 转发不进来。
       # 本地直接跑 python 时不用设——bootstrap.py 默认就是 127.0.0.1。
+      MNEMOSYNE_DATABASE_URL: "${MNEMOSYNE_DATABASE_URL:-postgresql+psycopg://mnemosyne:${MNEMOSYNE_POSTGRES_PASSWORD:-mnemosyne-dev}@postgres:5432/mnemosyne}"
       MNEMOSYNE_HOST: "0.0.0.0"
       PORT: "8000"
+      MNEMOSYNE_INDEX_WORKER: "external"
       HTTP_PROXY: ""
       HTTPS_PROXY: ""
       http_proxy: ""
@@ -46,17 +65,7 @@ services:
       NO_PROXY: "127.0.0.1,localhost"
       no_proxy: "127.0.0.1,localhost"
 
-    # 数据持久化：world.db（世界状态+记忆+日志）、checkpoints.db（存档）、
-    # chroma/（向量库）全在 /app/data 下。容器删了重建，老陈还记得你。
-    #
-    # 用命名卷而非 ./data 目录挂载：
-    # 每轮对话都要写 SQLite（turn_log / memories），而在 Windows 上把宿主目录 bind
-    # 进容器时，SQLite 需穿过 Docker Desktop 的文件系统翻译层，容易出现加锁失败或
-    # 明显变慢（Linux 无此问题）。命名卷位于容器自身文件系统，行为与 Linux 一致。
-    # 代价：不能用 Windows 资源管理器直接看库文件；要看用
-    #   docker compose exec mnemosyne python -c "..."   或先 `docker cp` 出来。
-    # 想改成直接挂目录（方便用本地工具看数据）就把下面两行换成：
-    #   - ./data:/app/data
+    # Chroma 和本地运行记录留在独立数据卷。
     volumes:
       - mnemosyne-data:/app/data
 
@@ -70,5 +79,26 @@ services:
       retries: 3
       start_period: 180s   # bootstrap 要建表+灌种子+索引 28 条 lore（要连调嵌入 API），给足时间
 
+  memory-index:
+    build: .
+    image: mnemosyne:latest
+    depends_on:
+      mnemosyne:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      MNEMOSYNE_DATABASE_URL: "${MNEMOSYNE_DATABASE_URL:-postgresql+psycopg://mnemosyne:${MNEMOSYNE_POSTGRES_PASSWORD:-mnemosyne-dev}@postgres:5432/mnemosyne}"
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+    dns:
+      - 223.5.5.5
+      - 119.29.29.29
+    command: ["python", "scripts/memory_index_worker.py"]
+    restart: unless-stopped
+
 volumes:
   mnemosyne-data:
+  mnemosyne-postgres:

@@ -4,11 +4,14 @@ import json
 import os
 import socket
 import unittest
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from contextlib import ExitStack, asynccontextmanager
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
 with patch("dotenv.load_dotenv", return_value=False), patch.dict(os.environ, {
@@ -19,8 +22,10 @@ with patch("dotenv.load_dotenv", return_value=False), patch.dict(os.environ, {
         from app import api
 
 from app.agent.harness import QueueFull, QueueTimeout, RunRegistry, TurnGate
-from app.memory.models import Memory
-from app.world.models import Base, InventoryItem, Player, Relationship, TurnLog
+from app.memory.models import Memory, MemoryIndex
+from app.world.models import (
+    Base, BrowserSession, ChatTurn, InventoryItem, Player, Relationship, Save, use_world_engine,
+)
 
 socket_connect = socket.socket.connect
 
@@ -57,8 +62,7 @@ class InterfaceTests(unittest.TestCase):
         self.engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
         self.addCleanup(self.engine.dispose)
         Base.metadata.create_all(self.engine)
-        self.db = self.patches.enter_context(patch("app.api.get_engine", return_value=self.engine))
-        self.patches.enter_context(patch.dict(api.sessions, {}, clear=True))
+        self.patches.enter_context(use_world_engine(self.engine))
         self.gate = self.patches.enter_context(patch.object(
             api, "gate", TurnGate(max_concurrency=4, per_session=2, wait_timeout=5)))
         self.runs = self.patches.enter_context(patch.object(
@@ -67,16 +71,71 @@ class InterfaceTests(unittest.TestCase):
         self.addCleanup(self.client.close)
         with Session(self.engine) as session:
             session.add_all([Player(id=1, name="甲"), Player(id=2, name="乙")])
+            session.flush()
+            session.add_all([Save(id=1), Save(id=2)])
             session.commit()
 
-    def test_new_visitor_does_not_create_player_or_read_database(self):
+    def bind_browser(self, session_id, save_id):
+        with Session(self.engine) as session:
+            session.add(BrowserSession(token_hash=sha256(session_id.encode()).hexdigest(), save_id=save_id))
+            session.commit()
+
+    def test_new_visitor_does_not_create_player(self):
         result = self.client.get("/session/state", params={"session_id": "new"})
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(result.json(), {"started": False, "turns": 0, "trust": 0, "memories": [], "items": []})
-        self.db.assert_not_called()
+        self.assertEqual(result.json(), {
+            "started": False, "turns": 0, "trust": 0, "memories": [], "items": [], "quests": [],
+        })
+        with Session(self.engine) as session:
+            self.assertEqual(session.scalar(select(func.count()).select_from(Player)), 2)
+            self.assertEqual(session.scalar(select(func.count()).select_from(BrowserSession)), 0)
+
+    def test_saved_world_survives_reopening_database(self):
+        from app.world.migrations import upgrade_database
+        from app.world.sessions import open_save
+        from app.world.commission import process_commission
+        from app.world.state import update_quest
+
+        with TemporaryDirectory() as directory:
+            url = f"sqlite:///{Path(directory) / 'saved-world.db'}"
+            first_engine = create_engine(url)
+            try:
+                upgrade_database(first_engine)
+                with use_world_engine(first_engine), patch.object(
+                    api.graph, "invoke", return_value={"npc_reply": "听见了。"},
+                ):
+                    for token, message in (("save-a", "我替你找阿福"), ("save-b", "空闲聊")):
+                        response = self.client.post("/chat", json={"session_id": token, "message": message})
+                        self.assertEqual(response.status_code, 200)
+                    first_id = open_save("save-a")
+                    second_id = open_save("save-b")
+                    self.assertNotEqual(first_id, second_id)
+                    self.assertEqual(update_quest(first_id, "邻镇有消息")["stage"], 1)
+                    self.assertEqual(update_quest(first_id, "路标指向王都")["stage"], 2)
+                    self.assertTrue(process_commission(first_id, "accept-a", "我愿意替你找阿福")["ok"])
+            finally:
+                first_engine.dispose()
+
+            reopened = create_engine(url)
+            try:
+                with use_world_engine(reopened):
+                    self.assertEqual(open_save("save-a"), first_id)
+                    self.assertEqual(open_save("save-b"), second_id)
+                    a = self.client.get("/session/state", params={"session_id": "save-a"}).json()
+                    b = self.client.get("/session/state", params={"session_id": "save-b"}).json()
+                    self.assertEqual(a["quests"][0]["stage"], 3)
+                    self.assertEqual(b["quests"][0]["stage"], 0)
+                    self.assertEqual(a["items"], [{"name": "学徒铜牌", "quantity": 1}])
+                    self.assertEqual(b["items"], [])
+                    messages = self.client.get("/history", params={"session_id": "save-a"}).json()
+                    self.assertEqual(messages, [
+                        {"who": "user", "text": "我替你找阿福"}, {"who": "npc", "text": "听见了。"},
+                    ])
+            finally:
+                reopened.dispose()
 
     def test_state_only_contains_current_players_active_data(self):
-        api.sessions["a"] = {"player_id": 1, "history": []}
+        self.bind_browser("a", 1)
         with Session(self.engine) as session:
             session.add_all([
                 Relationship(player_id=1, trust=3), Relationship(player_id=2, trust=-2),
@@ -84,22 +143,23 @@ class InterfaceTests(unittest.TestCase):
                 Memory(user_id="1", key="old", kind="semantic", content_raw="旧事实", is_active=False),
                 Memory(user_id="1", key="summary", kind="summary", content_raw="摘要"),
                 Memory(user_id="2", key="name", kind="semantic", content_raw="另一个玩家"),
-                InventoryItem(item_key="token", item_name="铜牌", holder="player:1", quantity=1),
-                InventoryItem(item_key="other", item_name="别人的物品", holder="player:2"),
-                InventoryItem(item_key="stock", item_name="铺里的匕首", holder="npc"),
-                TurnLog(player_id=1, turn=0, user_message="你好", npc_reply="嗯", trust_delta=0),
-                TurnLog(player_id=2, turn=0, user_message="你好", npc_reply="嗯", trust_delta=0),
+                InventoryItem(save_id=1, item_key="token", item_name="铜牌", holder="player:1", quantity=1),
+                InventoryItem(save_id=2, item_key="other", item_name="别人的物品", holder="player:2"),
+                InventoryItem(save_id=1, item_key="stock", item_name="铺里的匕首", holder="npc"),
+                ChatTurn(run_id="a-run", save_id=1, round_no=0, user_message="你好", npc_reply="嗯",
+                         conversation_key=sha256(b"a").hexdigest()),
+                ChatTurn(run_id="b-run", save_id=2, round_no=0, user_message="你好", npc_reply="嗯"),
             ])
             session.commit()
         result = self.client.get("/session/state", params={"session_id": "a"}).json()
         self.assertEqual(result, {
             "started": True, "turns": 1, "trust": 3,
             "memories": [{"key": "name", "kind": "semantic", "text": "玩家叫林风"}],
-            "items": [{"name": "铜牌", "quantity": 1}],
+            "items": [{"name": "铜牌", "quantity": 1}], "quests": [],
         })
 
     def test_stream_preserves_newlines_and_unicode(self):
-        api.sessions["a"] = {"player_id": 1, "history": []}
+        self.bind_browser("a", 1)
         class FakeGraph:
             async def astream(self, *args, **kwargs):
                 yield {"token": "第一句\n\n第二句"}
@@ -111,10 +171,12 @@ class InterfaceTests(unittest.TestCase):
         tokens = [json.loads(event.split("data: ", 1)[1])["text"] for event in events if event.startswith("event: token")]
         self.assertEqual(tokens, ["第一句\n\n第二句", "。锤子没停。"])
         self.assertEqual(events[-1], "data: [DONE]")
-        self.assertEqual(api.sessions["a"]["history"], ["玩家：你好", "老陈：第一句\n\n第二句。锤子没停。"])
+        self.assertEqual(api.history("a"), [
+            {"who": "user", "text": "你好"}, {"who": "npc", "text": "第一句\n\n第二句。锤子没停。"},
+        ])
 
     def test_stream_failure_is_reported_without_marking_complete(self):
-        api.sessions["a"] = {"player_id": 1, "history": []}
+        self.bind_browser("a", 1)
         class FakeGraph:
             async def astream(self, *args, **kwargs):
                 yield {"token": "还没说完"}
@@ -124,10 +186,10 @@ class InterfaceTests(unittest.TestCase):
         self.assertIn("event: error", response.text)
         self.assertNotIn("[DONE]", response.text)
         self.assertNotIn("internal details", response.text)
-        self.assertEqual(api.sessions["a"]["history"], [])
+        self.assertEqual(api.history("a"), [])
 
     def test_chat_returns_run_id_and_records_ok(self):
-        api.sessions["a"] = {"player_id": 1, "history": []}
+        self.bind_browser("a", 1)
         with patch.object(api.graph, "invoke", return_value={"npc_reply": "嗯。"}):
             response = self.client.post("/chat", json={"session_id": "a", "message": "你好"})
         self.assertEqual(response.status_code, 200)
@@ -136,7 +198,7 @@ class InterfaceTests(unittest.TestCase):
         record = self.runs.get(payload["run_id"])
         self.assertEqual(record["status"], "ok")
         self.assertEqual(record["mode"], "chat")
-        self.assertEqual(api.sessions["a"]["history"], ["玩家：你好", "老陈：嗯。"])
+        self.assertEqual(api.history("a"), [{"who": "user", "text": "你好"}, {"who": "npc", "text": "嗯。"}])
 
     def test_busy_session_is_rejected_with_429(self):
         self.patches.enter_context(patch.object(api, "gate", RejectingGate(QueueFull("a"))))
@@ -155,7 +217,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(self.runs.get(detail["run_id"])["status"], "queue_timeout")
 
     def test_stream_failure_is_kept_for_lookup_without_dialogue_text(self):
-        api.sessions["a"] = {"player_id": 1, "history": []}
+        self.bind_browser("a", 1)
         class FakeGraph:
             async def astream(self, *args, **kwargs):
                 yield {"reply_done": "听见了。"}
@@ -185,78 +247,6 @@ class InterfaceTests(unittest.TestCase):
                 self.assertEqual(result.status_code, 200)
                 self.assertIn(content_type, result.headers["content-type"])
 
-    def test_memory_edit_invalidates_summary_and_old_context_but_keeps_display_history(self):
-        api.sessions["a"] = {"player_id": 1, "history": ["玩家：我叫旧名字", "老陈：记住了"]}
-        with Session(self.engine) as session:
-            session.add_all([
-                Memory(id=100, user_id="1", key="name", kind="semantic", content_raw="旧名字"),
-                Memory(id=101, user_id="1", key="summary", kind="summary", content_raw="玩家叫旧名字"),
-                Memory(id=102, user_id="2", key="name", kind="semantic", content_raw="别人的名字"),
-            ])
-            session.commit()
-        self.assertEqual(len(self.client.get("/session/memories", params={"session_id": "a"}).json()), 1)
-        with patch("app.memory.controls._index_result", return_value="indexed"):
-            response = self.client.patch("/session/memories/100", json={"session_id": "a", "text": "新名字"})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["summary_invalidated"], 1)
-        self.assertEqual(response.json()["version"], 2)
-        self.assertEqual(api.sessions["a"]["context_from"], 2)
-        self.assertEqual(len(self.client.get("/history", params={"session_id": "a"}).json()), 2)
-        with patch.object(api.graph, "invoke", return_value={"npc_reply": "嗯"}) as invoke:
-            self.client.post("/chat", json={"session_id": "a", "message": "我叫什么"})
-        self.assertEqual(invoke.call_args.args[0]["history"], "")
-        with Session(self.engine) as session:
-            self.assertFalse(session.get(Memory, 100).is_active)
-            self.assertFalse(session.get(Memory, 101).is_active)
-            self.assertTrue(session.get(Memory, 102).is_active)
-        stale = self.client.delete("/session/memories/100", params={"session_id": "a"})
-        other = self.client.delete("/session/memories/102", params={"session_id": "a"})
-        self.assertEqual(stale.status_code, 409)
-        self.assertEqual(other.status_code, 404)
-
-    def test_index_pending_is_explicit_and_retry_does_not_disable_or_reset_context(self):
-        api.sessions["a"] = {"player_id": 1, "history": ["玩家：旧话", "老陈：嗯"]}
-        with Session(self.engine) as session:
-            session.add(Memory(id=100, user_id="1", key="name", kind="semantic", content_raw="旧名字"))
-            session.commit()
-        with patch("app.memory.controls._index_result", return_value="pending"):
-            response = self.client.patch("/session/memories/100", json={"session_id": "a", "text": "新名字"})
-        self.assertEqual(response.json()["index_status"], "pending")
-        new_id = response.json()["id"]
-        api.sessions["a"]["context_from"] = 1
-        with patch("app.memory.controls._index_result", return_value="indexed"):
-            retried = self.client.post(f"/session/memories/{new_id}/reindex", json={"session_id": "a"})
-        self.assertEqual(retried.json()["index_status"], "indexed")
-        self.assertEqual(api.sessions["a"]["context_from"], 1)
-        with Session(self.engine) as session:
-            self.assertTrue(session.get(Memory, new_id).is_active)
-
-    def test_memory_change_obeys_busy_gate_without_resetting_context(self):
-        api.sessions["a"] = {"player_id": 1, "history": ["玩家：你好"]}
-        self.patches.enter_context(patch.object(api, "gate", RejectingGate(QueueFull("a"))))
-        response = self.client.delete("/session/memories/1", params={"session_id": "a"})
-        self.assertEqual(response.status_code, 429)
-        self.assertNotIn("context_from", api.sessions["a"])
-
-    def test_metrics_are_scoped_and_unknown_session_does_not_touch_database(self):
-        self.assertEqual(self.client.get("/session/metrics", params={"session_id": "new"}).json(), {"started": False})
-        self.db.assert_not_called()
-        api.sessions["a"] = {"player_id": 1, "history": []}
-        with Session(self.engine) as session:
-            session.add_all([
-                TurnLog(player_id=1, turn=0, user_message="私密", npc_reply="嗯", trust_delta=0, tokens=12),
-                TurnLog(player_id=2, turn=0, user_message="他人私密", npc_reply="嗯", trust_delta=0, tokens=999),
-            ])
-            session.commit()
-        for player_id in (1, 2):
-            run = api.new_run(f"secret-{player_id}", "stream", player_id=player_id)
-            run.finish("ok")
-            self.runs.add(run)
-        result = self.client.get("/session/metrics", params={"session_id": "a"}).json()
-        self.assertEqual(result["turns"]["tokens"]["total"], 12)
-        self.assertEqual(result["runs"]["record_count"], 1)
-        self.assertIsNone(result["runs"]["metrics"]["first_token_ms"]["p50"])
-        self.assertNotIn("私密", json.dumps(result, ensure_ascii=False))
 
     def test_global_run_lookup_does_not_expose_session_credentials(self):
         run = api.new_run("secret-session", "stream", player_id=1)
@@ -280,6 +270,132 @@ class InterfaceTests(unittest.TestCase):
         self.assertNotIn("旧的秘密事实", context)
         self.assertEqual(updated["llm_ms"], 0)
         self.assertEqual(updated["llm_tokens"], 0)
+
+    def test_web_and_eval_rank_the_same_memories_from_the_same_input(self):
+        from app.agent import graph as graph_module
+        from app.memory import vectorstore
+        from app.world.models import use_world_engine
+        from scripts import eval_runner
+
+        observed = []
+        query = "我上次答应了什么？"
+        original_setup = eval_runner.apply_setup
+
+        def populate_memories(engine):
+            with Session(engine) as session:
+                for i in range(7):
+                    memory = Memory(user_id="1", key=f"promise_{i}", kind="semantic",
+                                    content_raw=f"第{i}个约定")
+                    session.add(memory)
+                session.commit()
+                for memory in session.scalars(select(Memory)).all():
+                    vectorstore.index_memory(memory)
+
+        def embed(text):
+            if text == query:
+                return [0.0, 0.0]
+            return [float(text[1]), 0.0]
+
+        def decide(state):
+            keys = [line.split("：", 1)[0].removeprefix("· ")
+                    for line in state["memories_text"].splitlines()]
+            observed.append((state["ablation"], keys))
+            return {"tool_call": None}
+
+        def index_count(engine):
+            with Session(engine) as session:
+                return session.scalar(select(func.count()).select_from(MemoryIndex))
+
+        def setup_eval(setup):
+            original_setup(setup)
+            from app.world.models import get_engine
+            engine = get_engine()
+            self.assertIsNot(engine, self.engine)
+            self.assertEqual(index_count(engine), 0)
+            populate_memories(engine)
+
+        def verify_scene(scene):
+            from app.world.models import get_engine
+            self.assertEqual(index_count(get_engine()), 7)
+            return True, "场景结束时仍能读取本场景的记忆"
+
+        with patch.object(vectorstore, "get_embedding", side_effect=embed), \
+                patch.object(vectorstore.chromadb, "PersistentClient",
+                             side_effect=AssertionError("评测不应访问网页的玩家索引")), \
+                patch.object(graph_module, "search_lore", return_value=[]), \
+                patch.object(graph_module, "decide", side_effect=decide), \
+                patch.object(graph_module, "respond", return_value={"npc_reply": "听见了。"}), \
+                patch.object(graph_module, "reflect", return_value={}):
+            web_graph = graph_module.build_graph(use_checkpoint=False)
+            with use_world_engine(self.engine), \
+                    patch.object(api, "graph_stream", web_graph), patch.object(api, "graph", web_graph):
+                populate_memories(self.engine)
+                for endpoint, session_id in (("/chat", "text"), ("/chat/stream", "stream")):
+                    self.bind_browser(session_id, 1)
+                    payload = {"session_id": session_id, "message": query}
+                    self.assertEqual(self.client.post(endpoint, json=payload).status_code, 200)
+
+                scene = {"id": "parity", "messages": [query], "assert_": verify_scene}
+                with patch.object(eval_runner, "apply_setup", side_effect=setup_eval):
+                    self.assertTrue(eval_runner.run_once(scene)[0])
+                    self.assertTrue(eval_runner.run_once(scene, eval_runner.ABLATION_GRID["full"])[0])
+                self.assertEqual(index_count(self.engine), 7)
+
+        expected_keys = [f"promise_{i}" for i in range(5)]
+        self.assertEqual(len(observed), 4)
+        self.assertEqual([keys for _, keys in observed], [expected_keys] * 4)
+        self.assertEqual([config["memory_source"] for config, _ in observed], ["retrieve"] * 4)
+        self.assertTrue(all(config == observed[0][0] for config, _ in observed))
+
+    def test_unindexed_legacy_memories_fall_back_to_recent_active_records(self):
+        from app.memory import vectorstore
+        from app.world.models import use_world_engine
+
+        with Session(self.engine) as session:
+            session.add_all([
+                Memory(user_id="1", key="first", kind="semantic", content_raw="较早的记忆"),
+                Memory(user_id="1", key="second", kind="semantic", content_raw="最近的记忆"),
+                Memory(user_id="1", key="inactive", kind="semantic", content_raw="旧版本", is_active=False),
+                Memory(user_id="2", key="other", kind="semantic", content_raw="别人的记忆"),
+            ])
+            session.commit()
+
+        with use_world_engine(self.engine), \
+                patch.object(vectorstore, "get_embedding", return_value=[0.0, 0.0]):
+            memories = vectorstore.retrieve("约定", "1", k=1)
+        self.assertEqual([memory.key for memory in memories], ["second"])
+
+    def test_stream_records_first_token_reply_and_save_timings(self):
+        self.bind_browser("a", 1)
+
+        class FakeGraph:
+            async def astream(self, *args, **kwargs):
+                yield {"token": "听见了。"}
+                yield {"reply_done": "听见了。"}
+
+        with patch.object(api, "graph_stream", FakeGraph()):
+            response = self.client.post("/chat/stream", json={"session_id": "a", "message": "你好"})
+        self.assertEqual(response.status_code, 200)
+        record = self.runs.get(response.headers["x-run-id"])
+        self.assertEqual(record["status"], "ok")
+        self.assertGreaterEqual(record["first_token_ms"], 0)
+        self.assertGreaterEqual(record["reply_ms"], record["first_token_ms"])
+        self.assertGreaterEqual(record["save_ms"], 0)
+
+    def test_missing_reply_event_does_not_fabricate_phase_timings(self):
+        self.bind_browser("a", 1)
+
+        class FakeGraph:
+            async def astream(self, *args, **kwargs):
+                yield {"token": "听见了。"}
+
+        with patch.object(api, "graph_stream", FakeGraph()):
+            response = self.client.post("/chat/stream", json={"session_id": "a", "message": "你好"})
+        record = self.runs.get(response.headers["x-run-id"])
+        self.assertEqual(record["status"], "ok")
+        self.assertIsNotNone(record["first_token_ms"])
+        self.assertIsNone(record["reply_ms"])
+        self.assertIsNone(record["save_ms"])
 
 
 if __name__ == "__main__":

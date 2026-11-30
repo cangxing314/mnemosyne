@@ -1,26 +1,23 @@
-"""向量检索（memories + lore 两个 collection）。
+"""检索玩家记忆与铁溪镇世界观。"""
 
-记忆两处存：memories 表存元数据、Chroma 存向量；写入两步，检索时按 id 回
-SQLite 取全文。lore 没有表，原文直接存在 Chroma 的 documents 里。
-
-两个 collection 分开：来源不同（世界观 vs 玩家）、lore 不变而记忆要沉底、
-检索范围不同（问世界查 lore，问玩家查记忆）。命名一律沿用，不改第二套。
-"""
-
+from datetime import datetime
+import logging
 import os
+import re
 
 import chromadb
 from dotenv import load_dotenv
-from openai import OpenAI
-from sqlalchemy import select
+from openai import OpenAI, OpenAIError
+from sqlalchemy import Float, literal, select
 from sqlalchemy.orm import Session
-from datetime import datetime
-from app.memory.models import Memory
+
+from app.memory.index_worker import now_utc, validate_vector
+from app.memory.models import Memory, MemoryIndex, Vector1024
 from app.persona.lore import LORE
 from app.world.models import get_engine
 
-# override=True：以项目根目录的 .env 为准，防系统残留的旧环境变量
 load_dotenv(override=True)
+logger = logging.getLogger(__name__)
 
 
 def get_embedding(text: str) -> list[float]:
@@ -28,6 +25,8 @@ def get_embedding(text: str) -> list[float]:
     client = OpenAI(
         base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
         api_key=os.getenv("DASHSCOPE_API_KEY"),
+        timeout=15,
+        max_retries=1,
     )
     resp = client.embeddings.create(
         model="text-embedding-v3",
@@ -36,68 +35,93 @@ def get_embedding(text: str) -> list[float]:
     return resp.data[0].embedding
 
 
-def get_collection():
-    """返回 memories collection（不存在会自动建）。"""
-    client = chromadb.PersistentClient(path="data/chroma")
-    return client.get_or_create_collection(name="memories")
+def index_memory(memory: Memory) -> None:
+    """为显式的索引维护调用或测试夹具同步更新一个向量。"""
+    memory_id = memory.id
+    embedding = validate_vector(get_embedding(memory.content_raw))
+    with Session(get_engine()) as session, session.begin():
+        job = session.get(MemoryIndex, memory_id, with_for_update=True)
+        if job is None:
+            job = MemoryIndex(memory_id=memory_id, available_at=now_utc())
+            session.add(job)
+        job.state, job.embedding, job.last_error = "ready", embedding, None
+        job.lease_token = None
 
 
-def index_memory(mem: Memory) -> None:
-    """记忆对象 → 向量 + 元数据，写进 Chroma，供语义检索。
+def _terms(text: str) -> set[str]:
+    parts = re.findall(r"[\u4e00-\u9fff]+|[a-z0-9]+", text.lower())
+    return {
+        token for part in parts
+        for token in ([part] if part.isascii() or len(part) == 1
+                      else [part[i:i + 2] for i in range(len(part) - 1)])
+    }
 
-    只存向量不存原文：全文在 SQLite，检索后按 id 回表取。
-    """
-    col = get_collection()
-    col.add(
-        ids=[str(mem.id)],                    # Chroma 主键（必须字符串）
-        embeddings=[get_embedding(mem.content_raw)],   # 语义指纹
-        metadatas=[{"user_id": mem.user_id, "key": mem.key}],  # 隔离/过滤用
+
+def _lexical_score(query: set[str], memory: Memory) -> int:
+    terms = _terms(memory.content_raw)
+    if memory.kind == "commitment":
+        terms.update(("承诺", "约定", "答应", "说好"))
+    return len(query & terms)
+
+
+def _vector_matches(engine, user_id: str, vector: list[float], limit: int):
+    ready = (
+        select(Memory, MemoryIndex.embedding).join(MemoryIndex)
+        .where(Memory.user_id == user_id, Memory.is_active.is_(True), MemoryIndex.state == "ready")
     )
+    with Session(engine) as session:
+        if engine.dialect.name == "postgresql":
+            distance = MemoryIndex.embedding.op("<->", return_type=Float())(literal(vector, type_=Vector1024()))
+            return session.execute(
+                ready.with_only_columns(Memory, distance).order_by(distance, Memory.id.desc()).limit(limit)
+            ).all()
+        rows = [
+            (memory, sum((a - b) ** 2 for a, b in zip(embedding, vector)) ** 0.5)
+            for memory, embedding in session.execute(ready) if embedding and len(embedding) == len(vector)
+        ]
+        return sorted(rows, key=lambda row: (row[1], -row[0].id))[:limit]
 
 
 def retrieve(query: str, user_id: str, k: int = 5,
              time_decay: bool = True, importance: bool = True) -> list[Memory]:
-    """按语义找该玩家最相关的 k 条记忆（相似度 × 时间衰减 × 重要性）。
+    """先限定当前玩家及生效版本，再排序，未索引的相关事实也可当场召回。"""
+    engine = get_engine()
+    active = select(Memory).where(Memory.user_id == user_id, Memory.is_active.is_(True))
+    with Session(engine) as session:
+        unindexed = list(session.scalars(
+            active.outerjoin(MemoryIndex).where(
+                (MemoryIndex.memory_id.is_(None)) | (MemoryIndex.state != "ready")
+            ).order_by(Memory.id.desc()).limit(k * 3)
+        ))
+        has_ready = session.scalar(select(Memory.id).join(MemoryIndex).where(
+            Memory.user_id == user_id, Memory.is_active.is_(True), MemoryIndex.state == "ready",
+        ).limit(1)) is not None
 
-    多捞 3 倍候选 → 三因子相乘重排 → 取 top-k。time_decay / importance 是
-    消融开关，关掉某因子看通过率怎么变。
-    """
-    col = get_collection()
-    result = col.query(
-        query_embeddings=[get_embedding(query)],
-        n_results=k * 3,                          # 多捞候选，重排后再取 top-k
-        where={"user_id": user_id},
-    )
-    # Chroma 的 distances 越小越像，和 ids 一一对应，转成相似度
-    distances = result["distances"][0]
-    sim_map = {}
-    for id_str, dist in zip(result["ids"][0], distances):
-        sim_map[int(id_str)] = 1.0 / (1.0 + dist)   # 距离 0.21 对应相似度 0.83
-
-    with Session(get_engine()) as session:
-        memories = session.execute(
-            select(Memory).where(Memory.id.in_(sim_map.keys()), Memory.is_active == True)
-        ).scalars().all()
-
-    def score_memory(mem: Memory) -> float:
-        """综合分 = 语义相似度 × 时间衰减 × 重要性。"""
-        sim = sim_map.get(mem.id, 0.0)
-        if time_decay:
-            age_hours = (datetime.now() - mem.created_at).total_seconds() / 3600
-            decay = 0.5 ** (age_hours / 168)     # 7 天半衰期，过 7 天权重减半
+    matches = []
+    if has_ready:
+        try:
+            vector = validate_vector(get_embedding(query))
+        except (OpenAIError, OSError, ValueError, TypeError) as exc:
+            logger.warning("语义检索暂时不可用，按文字匹配（%s）", type(exc).__name__)
         else:
-            decay = 1.0
-        if importance:
-            imp = mem.importance / 10             # 1-10 归一化到 0.1-1
-        else:
-            imp = 1.0
-        return sim * decay * imp
+            matches = _vector_matches(engine, user_id, vector, k * 3)
 
-    scored = sorted(memories, key=score_memory, reverse=True)
-    return scored[:k]
+    terms = _terms(query)
+    if not matches:
+        with Session(engine) as session:
+            recent = list(session.scalars(active.order_by(Memory.id.desc()).limit(k * 3)))
+        return sorted(recent, key=lambda memory: _lexical_score(terms, memory), reverse=True)[:k]
 
+    def score(match) -> float:
+        memory, distance = match
+        age_hours = max(0, (datetime.now() - memory.created_at).total_seconds() / 3600)
+        decay = 0.5 ** (age_hours / 168) if time_decay else 1.0
+        weight = memory.importance / 10 if importance else 1.0
+        return decay * weight / (1 + distance * distance)
 
-# lore 检索（第二个 collection）
+    pending_matches = [memory for memory in unindexed if _lexical_score(terms, memory) > 0]
+    pending_matches.sort(key=lambda memory: _lexical_score(terms, memory), reverse=True)
+    return (pending_matches + [memory for memory, _ in sorted(matches, key=score, reverse=True)])[:k]
 
 
 def get_lore_collection():
@@ -129,8 +153,14 @@ def search_lore(user_text: str, k: int = 3) -> list[dict]:
 
     category 有用：传闻要加"听人说"前缀，带分类 LLM 才知道哪条是传闻。
     """
-    col = get_lore_collection()
-    result = col.query(query_embeddings=[get_embedding(user_text)], n_results=k)
+    try:
+        col = get_lore_collection()
+        result = col.query(query_embeddings=[get_embedding(user_text)], n_results=k)
+    except (OpenAIError, OSError, ValueError, TypeError) as exc:
+        logger.warning("世界观向量检索暂时不可用（%s）", type(exc).__name__)
+        terms = _terms(user_text)
+        hits = [entry for entry in LORE if terms & _terms(entry["text"])]
+        return sorted(hits, key=lambda entry: len(terms & _terms(entry["text"])), reverse=True)[:k]
     documents = result["documents"][0]
     metadatas = result["metadatas"][0]
     return [

@@ -1,0 +1,149 @@
+"""记忆来源、跨对话召回和索引恢复的回归测试。"""
+
+from datetime import timedelta
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+
+with patch("dotenv.load_dotenv", return_value=False), patch.dict(os.environ, {
+    "MNEMOSYNE_API_KEY": "test-key", "MNEMOSYNE_BASE_URL": "https://example.invalid/v1",
+}):
+    from app import api
+    from app.agent import graph
+
+from app.agent.harness import RunRegistry, TurnGate
+from app.memory import index_worker, vectorstore
+from app.memory.models import Memory, MemoryEvent, MemoryIndex
+from app.memory.sources import record_player_turn
+from app.memory.store import save_facts
+from app.world.migrations import upgrade_database
+from app.world.models import use_world_engine
+from app.world.sessions import open_save
+
+OLD = "我给你带矿石"
+NEW = "矿石先算了，我改帮你把信送给孙六"
+QUERY = "上回说好我替你做什么？"
+
+
+def fact(text, quote):
+    return {"key": "promise", "kind": "commitment", "content_raw": text, "source_quote": quote}
+
+
+class MemoryRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.engine = create_engine("sqlite:///" + str(Path(directory) / "recovery.db"))
+        self.addCleanup(self.engine.dispose)
+        upgrade_database(self.engine)
+        self.enterContext(use_world_engine(self.engine))
+        self.save_id = open_save("memory-a")
+
+    def test_commitment_correction_survives_index_failure_and_new_conversation(self):
+        observed = []
+
+        def respond(state):
+            if state["user_message"] == QUERY:
+                observed.append((state["history"], state["memories_text"]))
+                return {"npc_reply": "替我给孙六送信。"}
+            return {"npc_reply": "我听见了。"}
+
+        def reflect_model(**kwargs):
+            prompt = kwargs["messages"][0]["content"]
+            items = []
+            if "玩家:" + OLD in prompt:
+                items = [fact("玩家答应带矿石", OLD)]
+            if "玩家:" + NEW in prompt:
+                self.assertIn("玩家答应带矿石", prompt)
+                items = [fact("玩家答应送信给孙六", "我改帮你把信送给孙六")]
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content=json.dumps(items, ensure_ascii=False)))], usage=None)
+
+        self.enterContext(patch.object(graph, "search_lore", return_value=[]))
+        self.enterContext(patch.object(graph, "decide", return_value={"tool_call": None}))
+        self.enterContext(patch.object(graph, "respond", side_effect=respond))
+        self.enterContext(patch.object(graph, "_maybe_summarize"))
+        self.enterContext(patch.object(graph.client.chat.completions, "create", side_effect=reflect_model))
+        compiled = graph.build_graph(use_checkpoint=False)
+        self.enterContext(patch.object(api, "graph", compiled))
+        self.enterContext(patch.object(api, "gate", TurnGate(wait_timeout=2)))
+        self.enterContext(patch.object(api, "runs", RunRegistry(path=None)))
+        client = self.enterContext(TestClient(api.app))
+
+        def send(token, text):
+            response = client.post("/chat", json={"session_id": token, "message": text})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["reply"]
+
+        send("memory-a", OLD)
+        send("memory-a", NEW)
+        for text in ("今天风大", "炉子真暖", "铁锤重吗", "天色晚了", "我先坐会儿"):
+            send("memory-a", text)
+
+        with patch.object(vectorstore, "get_embedding", side_effect=OSError("offline")), self.assertLogs(
+            index_worker.__name__, level="WARNING"
+        ):
+            self.assertEqual(index_worker.drain_index_jobs(), 1)
+
+        followup = client.post("/session/followup", json={"session_id": "memory-a"}).json()["session_id"]
+        self.assertEqual(client.get("/history", params={"session_id": followup}).json(), [])
+        reply = send(followup, QUERY)
+        self.assertIn("送信", reply)
+        self.assertEqual(observed[0][0], "")
+        self.assertIn("送信给孙六", observed[0][1])
+        self.assertNotIn("带矿石", observed[0][1])
+
+        read = lambda: client.get("/session/memory", params={"session_id": followup}).json()
+        before = read()
+        new, old = before["memories"]
+        self.assertEqual((new["version"], new["active"], new["index_state"], new["index_attempts"]),
+                         (2, True, "pending", 1))
+        self.assertEqual(new["source"]["message"], NEW)
+        self.assertEqual(new["source"]["quote"], "我改帮你把信送给孙六")
+        self.assertEqual((old["active"], old["superseded_by"], old["index_state"]), (False, new["id"], "obsolete"))
+        self.assertEqual([item["kind"] for item in before["events"]].count("visit"), 2)
+        self.assertEqual(client.get("/session/memory", params={"session_id": "unknown"}).json(),
+                         {"memories": [], "events": []})
+
+        later = index_worker.now_utc() + timedelta(minutes=3)
+        with patch.object(index_worker, "now_utc", return_value=later), patch.object(
+            vectorstore, "get_embedding", return_value=[1.0, 0.0]
+        ):
+            self.assertEqual(index_worker.drain_index_jobs(), 1)
+            hits = vectorstore.retrieve(QUERY, str(self.save_id))
+            self.assertEqual([memory.content_raw for memory in hits], ["玩家答应送信给孙六"])
+        self.assertEqual(read()["memories"][0]["index_state"], "ready")
+
+    def test_expired_lease_cannot_overwrite_a_recovered_vector(self):
+        event_id = record_player_turn(self.save_id, "source", OLD, 0, None)
+        save_facts(self.save_id, event_id, [fact(OLD, OLD)])
+        first = index_worker._claim()
+        self.assertIsNotNone(first)
+        later = index_worker.now_utc() + timedelta(seconds=index_worker.LEASE_SECONDS + 1)
+        with patch.object(index_worker, "now_utc", return_value=later):
+            second = index_worker._claim()
+            self.assertNotEqual(second.token, first.token)
+            index_worker._finish(second, vector=[1.0, 2.0])
+            index_worker._finish(first, vector=[9.0, 9.0])
+        with Session(self.engine) as session:
+            row = session.get(MemoryIndex, first.memory_id)
+            self.assertEqual((row.state, row.attempts, row.embedding), ("ready", 2, [1.0, 2.0]))
+
+    def test_replaying_old_source_cannot_restore_old_commitment(self):
+        old = record_player_turn(self.save_id, "turn-old", OLD, 0, None)
+        new = record_player_turn(self.save_id, "turn-new", NEW, 1, None)
+        save_facts(self.save_id, new, [fact("玩家答应送信给孙六", NEW)])
+        save_facts(self.save_id, old, [fact("玩家答应带矿石", OLD)])
+        save_facts(self.save_id, new, [fact("玩家答应送信给孙六", NEW)])
+        with Session(self.engine) as session:
+            self.assertEqual(len(session.scalars(select(MemoryEvent)).all()), 2)
+            self.assertEqual([item.content_raw for item in session.scalars(select(Memory))],
+                             ["玩家答应送信给孙六"])
+            self.assertIsNotNone(session.scalar(select(MemoryIndex)))

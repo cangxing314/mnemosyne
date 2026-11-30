@@ -3,14 +3,19 @@
 get_world_state 返回 dict 不返回 ORM 对象——ORM 对象挂着 session，关了会
 DetachedInstanceError，也没法直接 JSON 序列化。
 
-建玩家两个函数分工不同：get_or_create_player 按名字找、找不到才建（CLI 的
-"旅行者"要跨会话复用同一条）；create_player 无条件新建（Web 每会话一份干净数据）。
+世界物品和任务归属于存档，存档 ID 与玩家 ID 相同。
 """
+
+from collections.abc import Callable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.world.models import InventoryItem, Player, Quest, Relationship, get_engine
+from app.world.actions import execute_action
+from app.world.commission import PENDANT
+from app.world.investigation import clue_view, clues_for
+from app.world.models import InventoryItem, Player, Quest, Relationship, Save, get_engine
+from app.world.seed import create_player_save
 
 
 def get_world_state(player_id: int) -> dict:
@@ -25,11 +30,12 @@ def get_world_state(player_id: int) -> dict:
         )
         rel = relationship.scalar_one_or_none()
 
-        inventoryitem = session.execute(select(InventoryItem))
+        inventoryitem = session.execute(select(InventoryItem).where(InventoryItem.save_id == player_id))
         inv = inventoryitem.scalars().all()
 
-        quest = session.execute(select(Quest))
+        quest = session.execute(select(Quest).where(Quest.save_id == player_id))
         que = quest.scalars().all()
+        evidence = [clue_view(clue) for clue in clues_for(session, player_id)]
 
     snapshot = {
         "player_id": player_id,
@@ -44,11 +50,14 @@ def get_world_state(player_id: int) -> dict:
             }
             for i in inv
         ],
+        "evidence": evidence,
         "quests": [
             {
                 "quest_key": q.quest_key,
                 "title": q.title,
                 "stage": q.stage,
+                "commission_status": q.commission_status,
+                "letter_status": q.letter_status,
                 "clues": q.clues,
             }
             for q in que
@@ -61,89 +70,85 @@ def get_or_create_player(name: str) -> int:
     """按名字找玩家，找不到就新建，返回 id。"""
     with Session(get_engine()) as session:
         player = session.execute(
-            select(Player).where(Player.name == name)
+            select(Player).join(Save).where(Player.name == name)
         ).scalar_one_or_none()
 
         if player is not None:
             return player.id
 
-        player = Player(name=name)
-        session.add(player)
+        player_id = create_player_save(session, name)
         session.commit()
-        session.refresh(player)
-        return player.id
+        return player_id
 
 
-def create_player(name: str) -> int:
-    """无条件新建一个玩家，返回 id。
-
-    name 没有唯一约束，重名不报错、但两个会话会互读历史，名字得由调用方保证不重
-    （见 api.py 的 _new_visitor_name）。
-    """
-    with Session(get_engine()) as session:
-        player = Player(name=name)
-        session.add(player)
-        session.commit()
-        session.refresh(player)
-        return player.id
+def _write(player_id: int, action_id: str | None, name: str, args: dict,
+           apply: Callable[[Session], dict]) -> dict:
+    if action_id is not None:
+        result = execute_action(player_id, action_id, name, args, apply)
+        assert result is not None
+        return result
+    with Session(get_engine()) as session, session.begin():
+        return apply(session)
 
 
-# 下面三个是写工具的代码本体，Agent 通过它们真正改动世界状态。
-def transfer_item(player_id:int,item_key:str,direction:str)->dict:
-    """物品在 NPC 和玩家之间流转。
+def transfer_item(player_id: int, item_key: str, direction: str,
+                  *, action_id: str | None = None) -> dict:
+    """在当前存档内转移普通物品。铜牌通过专门的委托流程交付。"""
+    def apply(session: Session) -> dict:
+        if item_key == PENDANT:
+            return {"ok": False, "code": "commission_required",
+                    "error": "学徒铜牌由寻找阿福的委托流程交付或收回"}
 
-    direction 两值：give = NPC 给玩家（holder 写成 player:{id}），take = 玩家给 NPC。
-    """
-    with Session(get_engine()) as session:
-        item=session.execute(
-            select(InventoryItem).where(InventoryItem.item_key == item_key)
-        ).scalar_one_or_none()
-        if item is None:
-            return {"ok": False, "error": "没有这件物品"}
+        player = f"player:{player_id}"
         if direction == "give":
-            item.holder = f"player:{player_id}"  # give：NPC 给玩家
+            source, target = "npc", player
         elif direction == "take":
-            item.holder = "npc"  # take：玩家给 NPC
+            source, target = player, "npc"
         else:
             return {"ok": False, "error": "direction 只能是 give 或 take"}
-        session.commit()
-        return {"ok": True, "item_key": item.item_key,
-                "item_name": item.item_name, "holder": item.holder}
-def update_quest(clue:str)->dict:
-    """推进找阿福的任务。
 
-    stage 上限 2，由玩家线索推进；stage 3（正式委托、给铜牌）由 NPC 自己决定。
-    clues 是"玩家给过哪些线索"的账本，必须和 stage 分开记——stage 到顶后玩家再
-    给线索仍要入账，两条绑在一个 if 里会让 stage 一到 2 就静默丢线索。
-    同一条线索重复给不重复入账，也不重复推进 stage。
-    """
-    with Session(get_engine()) as session:
-        quest=session.execute(
-            select(Quest).where(Quest.quest_key == "find_apprentice")
-        ).scalar_one_or_none()
+        item = session.scalar(
+            select(InventoryItem)
+            .where(InventoryItem.save_id == player_id, InventoryItem.item_key == item_key)
+            .with_for_update()
+        )
+        if item is None or item.holder != source or item.quantity <= 0:
+            return {"ok": False, "error": "当前持有人没有可转移的物品"}
+        item.holder = target
+        return {"ok": True, "item_key": item.item_key, "item_name": item.item_name, "holder": target}
+
+    return _write(player_id, action_id, "transfer_item", {"item_key": item_key, "direction": direction}, apply)
+
+
+def update_quest(player_id: int, clue: str, *, action_id: str | None = None) -> dict:
+    """记录新线索并推进调查；正式交付由委托流程推进。"""
+    def apply(session: Session) -> dict:
+        quest = session.scalar(
+            select(Quest).where(Quest.save_id == player_id, Quest.quest_key == "find_apprentice")
+            .with_for_update()
+        )
         if quest is None:
             return {"ok": False, "error": "任务不存在"}
         if clue not in quest.clues:
-            quest.clues = quest.clues + [clue]   # 必须拼出新列表再赋值，JSON 列就地 append 不被追踪
+            quest.clues = [*quest.clues, clue]
             if quest.stage < 2:
                 quest.stage += 1
-            session.commit()
         return {"ok": True, "stage": quest.stage, "title": quest.title, "clues": quest.clues}
 
-def update_relationship(player_id: int, delta: int, reason: str) -> dict:
-    """调整信任值。
+    return _write(player_id, action_id, "update_quest", {"clue": clue}, apply)
 
-    trust 加 delta 后钳制在 [-10, 10]。玩家可能还没有态度记录，这里懒建一行
-    （default=0 只兜字段值、兜不住"行不存在"）。reason 供观测用，暂不落库。
-    """
-    with Session(get_engine()) as session:
-        rel=session.execute(
-            select(Relationship).where(Relationship.player_id == player_id)
-        ).scalar_one_or_none()
+
+def update_relationship(player_id: int, delta: int, reason: str,
+                        *, action_id: str | None = None) -> dict:
+    """调整信任值并限制在 -10 至 10。"""
+    def apply(session: Session) -> dict:
+        rel = session.scalar(
+            select(Relationship).where(Relationship.player_id == player_id).with_for_update()
+        )
         if rel is None:
-            rel=Relationship(player_id=player_id,trust=0,affection=0)
+            rel = Relationship(player_id=player_id, trust=0, affection=0)
             session.add(rel)
-        new_trust=min(max(-10,rel.trust+delta),10)
-        rel.trust=new_trust
-        session.commit()
+        rel.trust = min(max(-10, rel.trust + delta), 10)
         return {"ok": True, "trust": rel.trust, "affection": rel.affection}
+
+    return _write(player_id, action_id, "update_relationship", {"delta": delta, "reason": reason}, apply)
