@@ -25,14 +25,14 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 LANG=C.UTF-8
 
 # 构建期显式关掉代理，并把 pip 源加进"不走代理"名单。
 # 构建容器会继承宿主的代理设置（HTTP_PROXY 指向 host.docker.internal）；宿主代理
-# 不可达时 pip 连代理都连不上，构建挂在装包这一步。pip 源用清华镜像（国内直连可达），
-# 不需要代理，因此显式清空，构建结果不依赖宿主代理状态。
-ENV HTTP_PROXY= HTTPS_PROXY= http_proxy= https_proxy= NO_PROXY=pypi.tuna.tsinghua.edu.cn,localhost,127.0.0.1
+# 不可达时 pip 连代理都连不上。默认通过 PyPI 下载发行包。
+ENV HTTP_PROXY= HTTPS_PROXY= http_proxy= https_proxy= NO_PROXY=pypi.org,files.pythonhosted.org,localhost,127.0.0.1
 
 WORKDIR /app
 
-# 依赖版本与 pyproject.toml 一致（.venv 实测版本）；装包走清华源，国内构建不被墙
-RUN pip install -i https://pypi.tuna.tsinghua.edu.cn/simple openai==3.8.0 python-dotenv==1.2.3 sqlalchemy==2.0.52 alembic==1.20.1 psycopg[binary]==3.3.9 langgraph==1.2.11 langgraph-checkpoint-sqlite==3.1.1 chromadb==1.5.9 fastapi==0.141.1 uvicorn==0.52.4 langchain-core==1.6.2 langchain-openai==1.6.1
+# 固定直接依赖版本。需要镜像时可覆盖 PIP_INDEX_URL 构建参数。
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN pip install --index-url "$PIP_INDEX_URL" openai==3.8.0 python-dotenv==1.2.3 sqlalchemy==2.0.52 alembic==1.20.1 psycopg[binary]==3.3.9 langgraph==1.2.11 langgraph-checkpoint-sqlite==3.1.1 chromadb==1.5.9 fastapi==0.141.1 uvicorn==0.52.4 langchain-core==1.6.2 langchain-openai==1.6.1 websockets==16.1.1
 
 # 数据目录供 Chroma、运行记录和本地备用 SQLite 使用。
 # 这里建空目录，真正的库文件由下面的 bootstrap 生成；compose 会把它挂成数据卷。

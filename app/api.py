@@ -22,7 +22,9 @@ from app.memory.index_worker import drain_index_jobs, repair_index
 from app.memory.models import Memory, MemoryEvent, MemoryIndex
 from app.memory.store import find_active
 from app.world.actions import ActionConflict
-from app.world.commission import PENDANT
+from app.voice import router as voice_router
+from app.world.commission import PENDANT, is_voice_withdrawal, mark_voice_withdrawal, voice_accepts_commission
+from app.world.forge import ForgePreset, confirm_work, forge_view
 from app.world.investigation import (
     apprentice_introduced, clue_view, clues_for, courier_action, is_letter_promise, quest_for,
 )
@@ -34,6 +36,7 @@ from app.world.sessions import (
 
 
 active_turns: set[asyncio.Task] = set()
+voice_acceptances: dict[tuple[int, str], asyncio.Event] = {}
 logger = logging.getLogger(__name__)
 
 async def _work_memory_index():
@@ -65,6 +68,7 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="老陈铁匠铺", lifespan=lifespan)
+app.include_router(voice_router)
 app.mount("/img", StaticFiles(directory="static/img"), name="img")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 graph = build_graph(use_checkpoint=False)
@@ -84,14 +88,29 @@ class SessionRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=128)
 
 
+class VoiceWithdrawalRequest(SessionRequest):
+    target_request_id: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=2000)
+
+
 class CourierRequest(SessionRequest):
     operation: Literal["deliver", "bring_back"]
     request_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1, max_length=64)
 
 
+class ForgeConfirmRequest(SessionRequest):
+    quote_id: str = Field(min_length=1, max_length=128)
+    request_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1, max_length=64)
+
+
+class ForgeDemoRequest(SessionRequest):
+    preset: ForgePreset
+
+
 class ChatRequest(SessionRequest):
     message: str
     request_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1, max_length=64)
+    voice: bool = False
 
 
 @app.post("/chat")
@@ -153,6 +172,30 @@ def session_followup(req: SessionRequest):
     if token is None:
         raise HTTPException(404, detail={"code": "save_not_found"})
     return {"session_id": token}
+
+
+@app.get("/session/forge")
+def session_forge(session_id: str = Query(min_length=1, max_length=128)):
+    with Session(get_engine()) as session:
+        return forge_view(session, find_save_id(session, session_id))
+
+
+@app.post("/session/forge-demo")
+def session_forge_demo(req: ForgeDemoRequest):
+    open_save(req.session_id, forge_preset=req.preset)
+    return {"session_id": req.session_id}
+
+
+@app.post("/session/forge-confirm")
+def session_forge_confirm(req: ForgeConfirmRequest):
+    with Session(get_engine()) as session:
+        save_id = find_save_id(session, req.session_id)
+    if save_id is None:
+        raise HTTPException(404, detail={"code": "save_not_found"})
+    try:
+        return confirm_work(save_id, f"{req.request_id}:forge", req.quote_id)
+    except ActionConflict as exc:
+        raise HTTPException(409, detail={"code": "request_conflict", "message": str(exc)}) from exc
 
 
 @app.get("/history")
@@ -329,6 +372,7 @@ def _sse(event: str, payload: dict) -> str:
 async def _produce_turn(req: ChatRequest, save_id: int, queue: asyncio.Queue, run) -> bool:
     """跑一轮并推事件。成功返回 True；失败时自己推 error 事件并返回 False。"""
     reply = None
+    acceptance = None
     try:
         saved_reply = await run_in_threadpool(prepare_turn, save_id, req.request_id, req.message)
         if saved_reply is not None:
@@ -339,9 +383,20 @@ async def _produce_turn(req: ChatRequest, save_id: int, queue: asyncio.Queue, ru
 
         key = conversation_key(req.session_id)
         round_no, history = await run_in_threadpool(get_turn_context, save_id, key)
+        if req.voice and await run_in_threadpool(voice_accepts_commission, save_id, req.message, history):
+            acceptance = (save_id, req.request_id)
+            withdrawal = asyncio.Event()
+            voice_acceptances[acceptance] = withdrawal
+            await queue.put(_sse("action_pending", {"message": "我这就把铜牌给你。"}))
+            try:
+                await asyncio.wait_for(withdrawal.wait(), timeout=5)
+            except TimeoutError:
+                pass
+
         parts = []
         async for event in graph_stream.astream(
-            new_turn_state(save_id, req.message, round_no, history, request_id=req.request_id, conversation_key=key),
+            new_turn_state(save_id, req.message, round_no, history,
+                           request_id=req.request_id, conversation_key=key, voice_input=req.voice),
             stream_mode="custom",
             config={"callbacks": [run.recorder]},
         ):
@@ -378,6 +433,9 @@ async def _produce_turn(req: ChatRequest, save_id: int, queue: asyncio.Queue, ru
             "run_id": run.run_id,
         }))
         return False
+    finally:
+        if acceptance is not None:
+            voice_acceptances.pop(acceptance, None)
 
 
 async def _run_stream_turn(req: ChatRequest, save_id: int, queue: asyncio.Queue, run=None) -> None:
@@ -415,6 +473,24 @@ async def _run_stream_turn(req: ChatRequest, save_id: int, queue: asyncio.Queue,
     finally:
         runs.add(run)
         await queue.put(None)
+
+
+def _find_voice_save(session_id: str) -> int | None:
+    with Session(get_engine()) as session:
+        return find_save_id(session, session_id)
+
+
+@app.post("/voice/withdraw")
+async def voice_withdraw(req: VoiceWithdrawalRequest):
+    if not is_voice_withdrawal(req.message):
+        return {"ok": False, "code": "not_a_withdrawal"}
+    save_id = await run_in_threadpool(_find_voice_save, req.session_id)
+    pending = voice_acceptances.get((save_id, req.target_request_id))
+    if pending is None:
+        return {"ok": False, "code": "no_active_acceptance"}
+    result = await run_in_threadpool(mark_voice_withdrawal, save_id, req.target_request_id)
+    pending.set()
+    return result
 
 
 @app.post("/chat/stream")

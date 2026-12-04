@@ -1,5 +1,6 @@
 """铜牌委托、动作幂等和请求恢复。"""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from httpx import ASGITransport, AsyncClient
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session
@@ -19,8 +21,9 @@ with patch("dotenv.load_dotenv", return_value=False), patch.dict(os.environ, {
     from app.agent.graph import build_graph
 
 from app.agent.harness import RunRegistry, TurnGate
+from app.voice import forge_transcript
 from app.world.actions import ActionConflict
-from app.world.commission import ACTION, REPLIES, process_commission
+from app.world.commission import ACTION, REPLIES, mark_voice_withdrawal, process_commission
 from app.world.migrations import upgrade_database
 from app.world.models import ActionReceipt, use_world_engine
 from app.world.sessions import open_save
@@ -90,6 +93,57 @@ class CommissionTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), (3, "npc"))
         self.assertEqual(self.apply("accept-again", ACCEPT), delivered)
         self.assertEqual(self.apply("new-accept", ACCEPT)["code"], "already_returned")
+
+    def test_voice_homophone_correction_only_covers_the_complete_pendant_command(self):
+        self.assertEqual(forge_transcript("把铜拍给我。"), "把铜牌给我。")
+        self.assertEqual(forge_transcript("别把铜拍给我。"), "别把铜拍给我。")
+        self.assertEqual(forge_transcript("听说他拿着铜拍去了王都。"), "听说他拿着铜拍去了王都。")
+
+    def test_voice_withdrawal_while_acceptance_is_pending(self):
+        self.apply("offer", TRAVEL)
+        graph = build_graph(use_checkpoint=False)
+        self.enterContext(patch.object(api, "graph_stream", graph))
+        self.enterContext(patch.object(api, "gate", TurnGate(wait_timeout=2)))
+        self.enterContext(patch.object(api, "runs", RunRegistry(path=None)))
+
+        async def check():
+            async with AsyncClient(transport=ASGITransport(app=api.app),
+                                   base_url="http://testserver") as client:
+                acceptance = asyncio.create_task(client.post("/chat/stream", json={
+                    "session_id": "player-a", "request_id": "voice-accept",
+                    "voice": True, "message": ACCEPT,
+                }))
+                async with asyncio.timeout(2):
+                    while (self.save_id, "voice-accept") not in api.voice_acceptances:
+                        await asyncio.sleep(0.01)
+                self.assertEqual(self.snapshot(), (2, "npc"))
+                rejected = await client.post("/voice/withdraw", json={
+                    "session_id": "player-a", "target_request_id": "voice-accept", "message": "还在吗",
+                })
+                self.assertEqual(rejected.json()["code"], "not_a_withdrawal")
+                marked = await client.post("/voice/withdraw", json={
+                    "session_id": "player-a", "target_request_id": "voice-accept", "message": WITHDRAW,
+                })
+                self.assertEqual(marked.json()["code"], "withdrawal_recorded")
+                reply = await acceptance
+                self.assertIn("event: action_pending", reply.text)
+                self.assertIn(REPLIES["withdrawn"], reply.text)
+                self.assertEqual(self.snapshot(), (2, "npc"))
+                self.assertEqual(self.apply("voice-accept", ACCEPT)["code"], "withdrawn")
+
+        asyncio.run(check())
+
+    def test_voice_withdrawal_cannot_reverse_a_committed_delivery(self):
+        self.apply("offer", TRAVEL)
+        first = self.apply("already-issued", ACCEPT)
+        self.assertEqual(first["code"], "delivered")
+        self.assertEqual(mark_voice_withdrawal(self.save_id, "already-issued")["code"], "already_submitted")
+        self.assertEqual(self.apply("voice-withdraw-next", WITHDRAW)["code"], "withdraw_after_delivery")
+        self.assertEqual(self.snapshot(), (3, f"player:{self.save_id}"))
+        self.assertEqual(self.apply("already-issued", ACCEPT), first)
+        with Session(self.engine) as session:
+            receipts = session.scalars(select(ActionReceipt).where(ActionReceipt.save_id == self.save_id))
+            self.assertEqual(sum(row.result["code"] == "delivered" for row in receipts), 1)
 
     def test_failure_writing_receipt_rolls_back_delivery(self):
         self.apply("offer", TRAVEL)

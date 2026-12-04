@@ -6,8 +6,11 @@
   <meta name="theme-color" content="#151613">
   <title>炉火之间 · 老陈铁匠铺</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%23151613'/%3E%3Cpath d='M8 16h25l-7 7H15l-7-7Zm9 7h8v5h4v3H13v-3h4Z' fill='%23d6a66d'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/app.js" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=6">
+  <script src="/static/voice-audio.js?v=6" defer></script>
+  <script src="/static/voice-face.js?v=5" defer></script>
+  <script src="/static/voice.js?v=9" defer></script>
+  <script src="/static/app.js?v=6" defer></script>
 </head>
 <body>
   <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -17,6 +20,7 @@
     <symbol id="pin" viewBox="0 0 24 24"><path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2"/></symbol>
     <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="mic-icon" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M6 11a6 6 0 0 0 12 0m-6 6v4m-3 0h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
     <symbol id="spark" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3Z"/></symbol>
   </svg>
 
@@ -35,7 +39,8 @@
 
   <main class="workspace">
     <section class="scene" aria-label="老陈的铁匠铺">
-      <img class="portrait" src="/img/laochen.jpg" alt="炉火旁，铁匠老陈站在铺中" fetchpriority="high">
+      <img class="portrait" src="/img/laochen-live/base.png" alt="炉火旁，铁匠老陈站在铺中" fetchpriority="high">
+      <canvas id="voiceFace" class="portrait portrait-live" aria-hidden="true"></canvas>
       <div class="scene-shade"></div>
       <div class="scene-top"><span class="chapter-mark">壹</span><span>初至铁溪<span class="scene-top-sub">THE BLACKSMITH'S FORGE</span></span></div>
       <span class="scene-side">一炉火，一把锤，一段未完的故事。</span>
@@ -50,7 +55,7 @@
     </section>
 
     <section class="chat-panel" aria-label="与老陈交谈">
-      <div class="chat-heading"><div><span class="eyebrow">ENCOUNTER 01</span><h2>炉火边的交谈<span class="small-dot"></span></h2></div><span class="turn-label">已交谈 <b id="turnCount">0</b> 轮</span></div>
+      <div class="chat-heading"><div><span class="eyebrow">ENCOUNTER 01</span><h2>炉火边的交谈<span class="small-dot"></span></h2></div><div class="chat-heading-tools"><span class="turn-label">已交谈 <b id="turnCount">0</b> 轮</span><button class="voice-switch" id="voiceAutoRead" type="button" role="switch" aria-checked="true" hidden><i aria-hidden="true"></i>自动朗读</button></div></div>
       <section class="quest-tracker" aria-labelledby="questTitle">
         <div class="quest-heading">
           <h3 id="questTitle">炉边的线索</h3>
@@ -61,6 +66,8 @@
           <button class="quest-action" id="questAction" type="button" disabled>问问这副护手</button>
           <button class="quest-link" id="questPause" type="button" hidden>先缓一缓</button>
           <button class="quest-link" id="questJournal" type="button" aria-controls="journal">查看手记</button>
+          <button class="quest-link" id="forgeEntry" type="button" aria-haspopup="dialog" disabled>铁匠工单</button>
+          <button class="quest-link" id="demoGuideEntry" type="button" aria-haspopup="dialog" disabled>试玩指南</button>
         </div>
       </section>
       <div class="chat-scroll" id="chatScroll">
@@ -83,7 +90,20 @@
         <form class="composer" id="chatForm">
           <label class="sr-only" for="box">对老陈说的话</label>
           <textarea id="box" rows="2" maxlength="2000" placeholder="对老陈说点什么……" disabled></textarea>
-          <div class="composer-bottom"><span class="keyboard-hint">Enter 发送<span>·</span>Shift + Enter 换行</span><span class="input-count" id="inputCount">0 / 2000</span><button class="send-button" id="sendBtn" type="submit" disabled><span>发送</span><svg class="icon"><use href="#arrow"/></svg></button></div>
+          <div class="voice-channel" id="voiceChannel" aria-label="实时语音状态" hidden>
+            <div class="voice-line">
+              <span class="voice-state-dot" aria-hidden="true"></span>
+              <p class="voice-status" id="voiceStatus" role="status"></p>
+              <meter class="voice-level" id="voiceLevel" aria-label="麦克风输入电平" min="0" max="1" value="0"></meter>
+              <button class="voice-action" id="voiceInterrupt" type="button" hidden>打断播报</button>
+            </div>
+            <p class="voice-transcript" id="voiceTranscript" aria-label="正在识别的话" hidden></p>
+            <div class="voice-settings">
+              <select id="voiceDevice" aria-label="麦克风"><option value="">系统默认麦克风</option></select>
+              <button class="voice-action" id="voiceMic" type="button">暂停麦克风</button>
+            </div>
+          </div>
+          <div class="composer-bottom"><button class="voice-launch" id="voiceRecord" type="button" aria-pressed="false" aria-controls="voiceChannel" hidden><svg class="icon" aria-hidden="true"><use href="#mic-icon"/></svg><span>实时语音</span></button><span class="keyboard-hint">Enter 发送<span>·</span>Shift + Enter 换行</span><span class="input-count" id="inputCount">0 / 2000</span><button class="send-button" id="sendBtn" type="submit" disabled><span>发送</span><svg class="icon"><use href="#arrow"/></svg></button></div>
         </form>
         <div class="composer-note"><span class="small-dot"></span>你说过的话，可能会被他记住。</div>
       </div>
@@ -130,6 +150,58 @@
       <button class="quiet-button" id="courierClose" type="button">回铁匠铺</button>
       <button class="send-button" id="courierAction" type="button">把信交给孙六</button>
     </div>
+  </dialog>
+  <dialog id="demoGuide" class="reset-dialog demo-guide" aria-labelledby="demoGuideTitle">
+    <div class="dialog-heading">
+      <h2 id="demoGuideTitle">铁匠铺试玩指南</h2>
+      <button class="icon-button" id="demoGuideClose" type="button" aria-label="关闭试玩指南"><svg class="icon"><use href="#close"/></svg></button>
+    </div>
+    <p class="demo-guide-intro">选一条路线，从新的试玩存档开始。随时可以回到自己的存档。</p>
+    <section class="demo-route" aria-labelledby="investigationRouteTitle">
+      <h3 id="investigationRouteTitle">寻找阿福</h3>
+      <ol>
+        <li>先问老陈炉边的护手是谁的。</li>
+        <li>用自己的话告诉他两件事。你在渡口和阿福交谈过。货车去王都是孙六事后告诉你的。</li>
+        <li>在手记点「另开对话」。告诉老陈你把渡口的人认错了，然后查看决策记录，核对撤回的目击和保留的转述。</li>
+      </ol>
+      <button class="quest-action" id="demoInvestigation" type="button">开始调查试玩</button>
+    </section>
+    <section class="demo-route" aria-labelledby="forgeRouteTitle">
+      <h3 id="forgeRouteTitle">铁匠工单</h3>
+      <p>两份存档都有一张匕首旧单。试着让老陈暂停它，改成今晚修镰刀，预算二十铜，并留好猎户的铁料。</p>
+      <p>有余料时可确认报价，再看工单和库存。只剩预留料时可以核对旧单仍在排期。</p>
+      <div class="forge-demo-actions">
+        <button class="quest-action" id="demoForgeSpare" type="button">有余料试玩</button>
+        <button class="quiet-button" id="demoForgeReserved" type="button">预留料试玩</button>
+      </div>
+    </section>
+    <p id="demoGuideStatus" role="status" hidden></p>
+    <button class="quest-link" id="demoGuideReturn" type="button" hidden>返回我的存档</button>
+  </dialog>
+  <dialog id="forgeDialog" class="reset-dialog forge-dialog" aria-labelledby="forgeTitle">
+    <div class="dialog-heading">
+      <h2 id="forgeTitle">铁匠工单</h2>
+      <button class="icon-button" id="forgeClose" type="button" aria-label="关闭铁匠工单"><svg class="icon"><use href="#close"/></svg></button>
+    </div>
+    <p id="forgeStock"></p>
+    <ul class="forge-orders" id="forgeOrders" aria-label="已排期和暂停的工单"></ul>
+    <p id="forgeCatalog"></p>
+    <p>在交谈里告诉老陈要打匕首还是修镰刀，也可以说预算、什么时候用，或哪张旧单先搁下。</p>
+    <section class="forge-quote" id="forgeQuote" aria-labelledby="forgeQuoteTitle" hidden>
+      <h3 id="forgeQuoteTitle">待确认报价</h3>
+      <p id="forgeQuoteText"></p>
+      <button class="send-button" id="forgeConfirm" type="button">确认排期</button>
+    </section>
+    <p id="forgeStatus" role="status" hidden></p>
+    <details class="forge-demo" id="forgeDemo">
+      <summary>试玩对照存档</summary>
+      <p>两个试玩存档都已有一张匕首旧单。在各自存档用同一句话试改单，可以核对库存对结果的影响。</p>
+      <div class="forge-demo-actions">
+        <button class="quiet-button" id="forgeDemoSpare" type="button">有余料</button>
+        <button class="quiet-button" id="forgeDemoReserved" type="button">只剩预留料</button>
+      </div>
+    </details>
+    <button class="quest-link" id="forgeReturn" type="button" hidden>返回我的存档</button>
   </dialog>
   <dialog id="resetDialog" class="reset-dialog" aria-labelledby="resetTitle"><div class="dialog-symbol"><svg class="icon"><use href="#anvil"/></svg></div><h2 id="resetTitle">另一位旅人，另一段故事</h2><p>老陈会把你当作第一次进店的生面孔。当前对话会保留在原会话中。</p><div class="dialog-actions"><button class="quiet-button" id="cancelReset">继续这段交谈</button><button class="send-button" id="confirmReset">以新的身份进店</button></div></dialog>
 </body>

@@ -12,7 +12,10 @@ let activeStreams = 0;
 let savingCount = 0;
 let viewVersion = 0;
 let pendingSend = null;
+let activeVoiceTurn = null;
 let pendingCourier = null;
+let pendingForge = null;
+let forge = null;
 let worldBusy = false;
 let journalReady = false;
 let started = false;
@@ -30,12 +33,32 @@ function newSessionId() {
   return window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-let sessionId;
+let sessionId = newSessionId();
+let regularSessionId = sessionId;
+let regularDraft = "";
+let demoActive = false;
 try {
-  sessionId = localStorage.getItem("laochen_session") || newSessionId();
-  localStorage.setItem("laochen_session", sessionId);
-} catch {
-  sessionId = newSessionId();
+  regularSessionId = localStorage.getItem("laochen_session") || regularSessionId;
+  localStorage.setItem("laochen_session", regularSessionId);
+  sessionId = window.sessionStorage?.getItem("laochen_forge_demo") || regularSessionId;
+  demoActive = sessionId !== regularSessionId;
+} catch { /* 当前页面仍可继续。 */ }
+
+function setSession(token, demo = demoActive) {
+  sessionId = token;
+  demoActive = demo;
+  pendingSend = null;
+  activeVoiceTurn = null;
+  pendingCourier = null;
+  pendingForge = null;
+  if (!demo) regularSessionId = token;
+  try {
+    if (demo) window.sessionStorage?.setItem("laochen_forge_demo", token);
+    else {
+      localStorage.setItem("laochen_session", token);
+      window.sessionStorage?.removeItem("laochen_forge_demo");
+    }
+  } catch { /* 当前页面仍可继续。 */ }
 }
 
 function setConnection(state, text) {
@@ -55,13 +78,24 @@ function updateInput() {
   document.querySelectorAll("[data-prompt]").forEach((button) => {
     button.disabled = busy || worldBusy || !ready;
   });
-  const gameBlocked = activeStreams > 0 || worldBusy || !ready || !journalReady;
-  $("resetBtn").disabled = activeStreams > 0 || worldBusy || !ready;
+  const sessionBusy = activeStreams > 0 || worldBusy;
+  const gameBlocked = sessionBusy || !ready || !journalReady;
+  $("resetBtn").disabled = sessionBusy || !ready;
   $("questAction").disabled = gameBlocked || !questAction;
   $("questPause").disabled = gameBlocked || !questExtra;
   $("followupBtn").disabled = gameBlocked || !started;
   $("courierAction").disabled = gameBlocked;
   $("courierClose").disabled = worldBusy;
+  $("forgeEntry").disabled = gameBlocked;
+  $("forgeClose").disabled = worldBusy;
+  $("forgeConfirm").disabled = gameBlocked || !forge?.pending_quote;
+  $("demoGuideEntry").disabled = gameBlocked;
+  $("demoGuideClose").disabled = worldBusy;
+  $("forgeReturn").disabled = sessionBusy;
+  $("demoGuideReturn").disabled = sessionBusy;
+  for (const id of ["forgeDemoSpare", "forgeDemoReserved",
+    "demoInvestigation", "demoForgeSpare", "demoForgeReserved"]) $(id).disabled = gameBlocked;
+  voice?.sync();
 }
 
 function updateSavingStatus() {
@@ -96,8 +130,19 @@ function addMessage(who, text, pending = false) {
   body.className = "message-body";
   body.textContent = pending ? "···" : text;
   message.append(label, body);
+  let replay;
+  if (who === "npc") {
+    replay = document.createElement("button");
+    replay.type = "button";
+    replay.className = "message-replay";
+    replay.textContent = "重听";
+    replay.setAttribute("aria-label", "重听这条回复");
+    replay.hidden = pending || !voice?.canReplay(text);
+    replay.addEventListener("click", () => voice?.replay(body.textContent, replay));
+    message.append(replay);
+  }
   log.append(message);
-  return { message, body };
+  return { message, body, replay };
 }
 
 function setJournal(open) {
@@ -123,14 +168,17 @@ async function syncJournal() {
   const version = viewVersion;
   const update = ++journalUpdate;
   const token = sessionId;
-  const [data, quest] = await Promise.all([
+  const [data, quest, forgeState] = await Promise.all([
     sessionJSON("/session/state", token),
     sessionJSON("/session/investigation", token),
+    sessionJSON("/session/forge", token).catch(() => null),
   ]);
   if (version !== viewVersion || update !== journalUpdate) return;
   started = data.started;
   journalReady = true;
   investigation = quest;
+  forge = forgeState;
+  renderForge();
   renderJournal(data);
   renderQuest();
   updateSavingStatus();
@@ -140,6 +188,8 @@ async function syncJournal() {
 const QUEST_STAGES = ["等待线索", "追查线索", "已有方向", "已接下委托"];
 const CLUE_KINDS = { rumor: "传闻", eyewitness: "玩家目击", letter: "孙六回信" };
 const STEP_LABELS = {
+  forge_quoted: "工单报价", forge_no_iron: "核对铁料", forge_no_slot: "核对排期",
+  forge_over_budget: "核对预算", forge_unknown_order: "核对旧单", forge_already_scheduled: "工单已排期",
   offered: "提出委托", delivered: "交付铜牌", already_delivered: "已在背包",
   withdrawn: "暂缓交付", withdraw_after_delivery: "交付已完成",
   returned: "收回铜牌", already_returned: "已归还",
@@ -153,7 +203,7 @@ const STEP_LABELS = {
   quote_not_in_player_turn: "核对线索原话", no_matching_promise: "未找到有效送信约定",
 };
 const TOOL_LABELS = {
-  tool_get_world_state: "核对世界状态", tool_recall_memory: "查找记忆", tool_search_lore: "查询镇上消息",
+  tool_quote_forge_order: "核对铁匠工单", tool_get_world_state: "核对世界状态", tool_recall_memory: "查找记忆", tool_search_lore: "查询镇上消息",
   tool_transfer_item: "转移物品", tool_update_relationship: "调整信任", afu_commission: "核对委托条件",
 };
 
@@ -350,16 +400,123 @@ async function refreshDecisions() {
   }
 }
 
+const FORGE_DAYS = ["今日", "明日"];
+
+function setForgeStatus(text) {
+  $("forgeStatus").textContent = text;
+  $("forgeStatus").hidden = !text;
+}
+
+function renderForge() {
+  const quote = forge?.pending_quote;
+  $("forgeEntry").textContent = quote ? "工单待确认" : "铁匠工单";
+  $("forgeReturn").hidden = !demoActive;
+  $("demoGuideReturn").hidden = !demoActive;
+  $("forgeQuote").hidden = !quote;
+  $("forgeStock").textContent = forge
+    ? `可用普通铁料 ${forge.available_iron} 份 · 猎户预留 ${forge.reserved_iron} 份`
+    : "暂时无法读取工单和铁料。";
+  $("forgeCatalog").textContent = forge ? Object.values(forge.catalog).map(work => `${work.name} ${work.price} 铜`).join(" · ") : "";
+  const orders = $("forgeOrders");
+  orders.replaceChildren();
+  if (forge && !forge.orders.length) {
+    const empty = document.createElement("li");
+    empty.textContent = "你还没有工单。";
+    orders.append(empty);
+  }
+  for (const order of forge?.orders ?? []) {
+    const row = document.createElement("li");
+    const status = order.status === "paused" ? "已暂停" : `${FORGE_DAYS[order.delivery_day]}交货`;
+    row.textContent = `#${order.id} ${order.name} · ${status} · ${order.price} 铜`;
+    orders.append(row);
+  }
+  if (quote) {
+    const pause = quote.pause_order ? `。同时暂停 #${quote.pause_order.id} ${quote.pause_order.name}` : "";
+    $("forgeQuoteText").textContent = `${quote.name} · ${quote.price} 铜 · ${FORGE_DAYS[quote.delivery_day]}交货 · 用 ${quote.iron} 份普通铁料${pause}。`;
+  }
+}
+
+async function confirmForgeOrder() {
+  const quote = forge?.pending_quote;
+  if (!quote || worldBusy || activeStreams || !journalReady) return;
+  if (pendingForge?.quoteId !== quote.quote_id) {
+    pendingForge = { quoteId: quote.quote_id, requestId: newSessionId() };
+  }
+  worldBusy = true;
+  updateInput();
+  setForgeStatus("");
+  try {
+    const result = await sessionJSON("/session/forge-confirm", sessionId, {
+      quote_id: quote.quote_id, request_id: pendingForge.requestId,
+    });
+    pendingForge = null;
+    if (result.ok) {
+      setForgeStatus(`工单 #${result.order.id} 已保存。`);
+    } else {
+      setForgeStatus("这份报价已失效。回到交谈，请老陈重新报价。");
+    }
+    forge = { ...forge, pending_quote: null };
+    renderForge();
+    try { await syncJournal(); } catch { setForgeStatus("操作已返回，暂时无法同步工单。刷新后可核对。"); }
+  } catch {
+    setForgeStatus("暂时没能确认。可以再点一次确认排期。");
+  } finally {
+    worldBusy = false;
+    updateInput();
+  }
+}
+
+async function startDemo(preset = null) {
+  if (worldBusy || activeStreams || !journalReady) return;
+  const guide = $("demoGuide");
+  const fromGuide = guide.open;
+  const status = fromGuide ? setDemoGuideStatus : setForgeStatus;
+  worldBusy = true;
+  updateInput();
+  status("");
+  try {
+    const token = newSessionId();
+    if (preset) await sessionJSON("/session/forge-demo", token, { preset });
+    if (!demoActive) regularDraft = box.value;
+    box.value = "";
+    setSession(token, true);
+    await loadHistory();
+    if (!ready || !journalReady) {
+      status("对话暂时没连上。回到聊天后可以重新连接。");
+    } else if (fromGuide) {
+      guide.close();
+      setStatus(preset ? "工单试玩已开始。向老陈说明你想怎样改单。" : "调查试玩已开始。先问问炉边的护手。");
+    } else {
+      setForgeStatus("对照存档已打开。关闭工单面板，就能向老陈提出改单。");
+    }
+  } catch {
+    status("暂时没能开始试玩，请再试一次。");
+  } finally {
+    worldBusy = false;
+    updateInput();
+  }
+}
+
+function setDemoGuideStatus(text) {
+  $("demoGuideStatus").textContent = text;
+  $("demoGuideStatus").hidden = !text;
+}
+
+function returnToRegularSession(dialog) {
+  box.value = regularDraft;
+  regularDraft = "";
+  setSession(regularSessionId, false);
+  dialog.close();
+  void loadHistory();
+}
+
 async function followupConversation() {
   if (!started || worldBusy || !journalReady || activeStreams > 0) return;
   worldBusy = true;
   updateInput();
   try {
     const result = await sessionJSON("/session/followup", sessionId, {});
-    sessionId = result.session_id;
-    pendingSend = null;
-    pendingCourier = null;
-    try { localStorage.setItem("laochen_session", sessionId); } catch { /* 当前页面仍可继续。 */ }
+    setSession(result.session_id);
     setJournal(false);
     await loadHistory();
   } catch {
@@ -435,9 +592,12 @@ async function loadHistory() {
   busy = false;
   savingCount = 0;
   ready = false;
+  voice?.reset();
   started = false;
   journalReady = false;
   investigation = EMPTY_CASE;
+  forge = null;
+  renderForge();
   $("decisionList").replaceChildren();
   renderQuest();
   setConnection("connecting", "正在连接");
@@ -475,7 +635,7 @@ async function loadHistory() {
 }
 
 // 按完整 SSE 事件解析，字节和事件都可能跨网络分块。
-async function readReply(response, onToken, onReplyDone, onWaiting) {
+async function readReply(response, onToken, onReplyDone, onWaiting, onActionPending) {
   if (!response.body) throw new Error("浏览器不支持流式读取");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -500,6 +660,7 @@ async function readReply(response, onToken, onReplyDone, onWaiting) {
       onReplyDone(payload.reply, payload.replayed === true);
     }
     else if (type === "waiting") onWaiting(JSON.parse(data) || {});
+    else if (type === "action_pending") onActionPending(JSON.parse(data).message);
     else if (!type) onToken(data);
   }
   try {
@@ -521,13 +682,15 @@ async function readReply(response, onToken, onReplyDone, onWaiting) {
   }
 }
 
-async function send(prompt) {
-  const fromComposer = typeof prompt !== "string" || box.value.trim() === prompt;
+async function send(prompt, { voiceInput = false, timing } = {}) {
+  const fromComposer = !voiceInput && (typeof prompt !== "string" || box.value.trim() === prompt);
   const text = typeof prompt === "string" ? prompt : box.value.trim();
   if (!text || busy || worldBusy || !ready) return;
+  const spokenReply = voice?.beginReply(timing);
   const requestId = ++latestRequest;
   const turnId = pendingSend?.text === text ? pendingSend.id : newSessionId();
   pendingSend = { text, id: turnId };
+  if (voiceInput) activeVoiceTurn = turnId;
   const version = viewVersion;
   const current = () => version === viewVersion;
   const latest = () => current() && requestId === latestRequest;
@@ -548,6 +711,7 @@ async function send(prompt) {
     replyDone = true;
     if (pendingSend?.id === turnId) pendingSend = null;
     reply.body.textContent = finalText || "（老陈沉默了一会儿，没有回答。）";
+    reply.replay.hidden = !voice?.canReplay(finalText || "");
     reply.message.classList.remove("pending");
     turns += 1;
     $("turnCount").textContent = turns;
@@ -555,7 +719,8 @@ async function send(prompt) {
     updateSavingStatus();
     if (latest() && !replayed) {
       busy = false;
-      setStatus("老陈说完了，可以接着聊。");
+      voice?.finishReply(spokenReply, finalText || "");
+      setStatus(voice?.active ? "文字回复已收到。" : "老陈说完了，可以接着聊。");
       updateInput();
     }
     scrollDown();
@@ -566,7 +731,8 @@ async function send(prompt) {
     const response = await fetch("/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text, session_id: sessionId, request_id: turnId }),
+      body: JSON.stringify({ message: text, session_id: sessionId, request_id: turnId,
+        ...(voiceInput ? { voice: true } : {}) }),
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     await readReply(response, (token) => {
@@ -578,9 +744,14 @@ async function send(prompt) {
         if (latest()) setStatus("老陈正在回应，你可以先写下一句。");
       }
       reply.body.textContent += token;
+      if (latest()) voice?.addReplyToken(spokenReply, token);
       scrollDown();
     }, finishReply, ({ ahead } = {}) => {
       if (latest()) setStatus(ahead ? `前面还有 ${ahead} 轮，正在排队……` : "话已经送到，上一轮记忆保存后就会回应。");
+    }, (message) => {
+      if (!latest()) return;
+      setStatus("老陈准备交付铜牌，可以在交付前改口。");
+      voice?.announce(message);
     });
     if (!current()) return;
     if (replayed) {
@@ -592,15 +763,17 @@ async function send(prompt) {
     savingCount = Math.max(0, savingCount - 1);
     if (latest()) setConnection("", "已连接");
     try { await syncJournal(); } catch { $("syncNote").textContent = "交谈已结束，手记暂未同步。"; }
-    if (latest()) setStatus("这一轮交谈已结束。你还想问些什么？");
+    if (latest()) setStatus(voice?.active ? "这一轮已保存。" : "这一轮交谈已结束。你还想问些什么？");
   } catch (error) {
     if (!current()) return;
+    if (latest() && !replyDone) voice?.interrupt();
     const waitPhase = error && (error.phase === "busy" || error.phase === "queue");
     if (waitPhase) {
       // 这一轮没真正开始：撤掉两条气泡，把话还回输入框，等空位再发
       userMessage.message.remove();
       reply.message.remove();
-      if (!box.value.trim()) box.value = text;
+      if (voiceInput) keepVoiceDraft(text);
+      else if (!box.value.trim()) box.value = text;
       showNotice(error.message || "店里正忙，稍后再发。", false);
       setConnection("", "已连接");
       if (latest()) setStatus("等前面这轮说完，再发一次。");
@@ -609,7 +782,10 @@ async function send(prompt) {
     if (replyDone) savingCount = Math.max(0, savingCount - 1);
     else {
       reply.message.classList.add("interrupted");
-      if (latest() && !box.value.trim()) box.value = text;
+      if (latest()) {
+        if (voiceInput) keepVoiceDraft(text);
+        else if (!box.value.trim()) box.value = text;
+      }
     }
     if (error?.phase === "conflict" && pendingSend?.id === turnId) pendingSend = null;
     if (!received && !replyDone) reply.body.textContent = "这次没能听到老陈的回应。";
@@ -622,9 +798,11 @@ async function send(prompt) {
     setConnection("offline", "交谈中断");
     if (latest()) setStatus("重新连接后，可以继续交谈。");
     ready = false;
+    voice?.stopLive("交谈中断，麦克风已关闭。", true);
   } finally {
     reply.message.classList.remove("pending");
     activeStreams -= 1;
+    if (activeVoiceTurn === turnId) activeVoiceTurn = null;
     if (current()) {
       if (latest()) {
         busy = false;
@@ -660,6 +838,27 @@ $("questJournal").addEventListener("click", () => {
   if (!window.matchMedia("(min-width: 1181px)").matches) setJournal(true);
   $("clueHeading").focus();
 });
+$("forgeEntry").addEventListener("click", () => {
+  setForgeStatus("");
+  renderForge();
+  $("forgeDialog").showModal();
+});
+$("forgeClose").addEventListener("click", () => $("forgeDialog").close());
+$("forgeDialog").addEventListener("cancel", event => { if (worldBusy) event.preventDefault(); });
+$("forgeConfirm").addEventListener("click", confirmForgeOrder);
+$("forgeDemoSpare").addEventListener("click", () => startDemo("spare"));
+$("forgeDemoReserved").addEventListener("click", () => startDemo("reserved_only"));
+$("forgeReturn").addEventListener("click", () => returnToRegularSession($("forgeDialog")));
+$("demoGuideEntry").addEventListener("click", () => {
+  setDemoGuideStatus("");
+  $("demoGuide").showModal();
+});
+$("demoGuideClose").addEventListener("click", () => $("demoGuide").close());
+$("demoGuide").addEventListener("cancel", (event) => { if (worldBusy) event.preventDefault(); });
+$("demoInvestigation").addEventListener("click", () => startDemo());
+$("demoForgeSpare").addEventListener("click", () => startDemo("spare"));
+$("demoForgeReserved").addEventListener("click", () => startDemo("reserved_only"));
+$("demoGuideReturn").addEventListener("click", () => returnToRegularSession($("demoGuide")));
 $("decisionLog").addEventListener("toggle", () => {
   if ($("decisionLog").open) void refreshDecisions();
 });
@@ -679,13 +878,38 @@ document.addEventListener("keydown", (event) => { if (event.key === "Escape") se
 $("resetBtn").addEventListener("click", () => $("resetDialog").showModal());
 $("cancelReset").addEventListener("click", () => $("resetDialog").close());
 $("confirmReset").addEventListener("click", () => {
-  sessionId = newSessionId();
-  pendingSend = null;
-  pendingCourier = null;
-  try { localStorage.setItem("laochen_session", sessionId); } catch { /* 当前页面仍可使用新会话。 */ }
+  setSession(newSessionId(), false);
   $("resetDialog").close();
   turns = 0;
   renderJournal({ started: false, turns: 0, trust: 0, memories: [], items: [] });
   loadHistory();
 });
+
+function keepVoiceDraft(text) {
+  const separator = box.value && !box.value.endsWith("\n") ? "\n" : "";
+  box.value = (box.value + separator + text).slice(0, 2000);
+  updateInput();
+}
+
+function canTalk() {
+  return ready && !worldBusy && !["demoGuide", "forgeDialog", "courierDialog", "resetDialog"].some((id) => $(id).open);
+}
+
+function noteVoicePhrase(message) {
+  if (!activeVoiceTurn) return;
+  void sessionJSON("/voice/withdraw", sessionId, { target_request_id: activeVoiceTurn, message }).catch(() => {});
+}
+
+const voice = window.createLaochenVoice?.({
+  record: $("voiceRecord"), autoRead: $("voiceAutoRead"),
+  status: $("voiceStatus"), transcript: $("voiceTranscript"), channel: $("voiceChannel"),
+  faceCanvas: $("voiceFace"), mic: $("voiceMic"), interruptButton: $("voiceInterrupt"),
+  device: $("voiceDevice"), level: $("voiceLevel"), onPhrase: noteVoicePhrase,
+  waiting: () => busy || activeStreams > 0,
+  canListen: canTalk,
+  canSend: () => canTalk() && !busy && activeStreams === 0,
+  sendTranscript: (text, timing) => send(text, { voiceInput: true, timing }),
+  keepDraft: keepVoiceDraft,
+});
+document.addEventListener("close", updateInput, true);
 loadHistory();

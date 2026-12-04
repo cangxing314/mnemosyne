@@ -1,5 +1,6 @@
 """检索玩家记忆与铁溪镇世界观。"""
 
+from collections.abc import Callable
 from datetime import datetime
 import logging
 import os
@@ -22,9 +23,12 @@ logger = logging.getLogger(__name__)
 
 def get_embedding(text: str) -> list[float]:
     """一句话 → 1024 维向量。"""
+    api_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("DASHSCOPE_API_KEY 未配置")
     client = OpenAI(
         base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-        api_key=os.getenv("DASHSCOPE_API_KEY"),
+        api_key=api_key,
         timeout=15,
         max_retries=1,
     )
@@ -83,7 +87,8 @@ def _vector_matches(engine, user_id: str, vector: list[float], limit: int):
 
 
 def retrieve(query: str, user_id: str, k: int = 5,
-             time_decay: bool = True, importance: bool = True) -> list[Memory]:
+             time_decay: bool = True, importance: bool = True, *,
+             embed: Callable[[str], list[float]] | None = None) -> list[Memory]:
     """先限定当前玩家及生效版本，再排序，未索引的相关事实也可当场召回。"""
     engine = get_engine()
     active = select(Memory).where(Memory.user_id == user_id, Memory.is_active.is_(True))
@@ -100,7 +105,7 @@ def retrieve(query: str, user_id: str, k: int = 5,
     matches = []
     if has_ready:
         try:
-            vector = validate_vector(get_embedding(query))
+            vector = validate_vector((embed or get_embedding)(query))
         except (OpenAIError, OSError, ValueError, TypeError) as exc:
             logger.warning("语义检索暂时不可用，按文字匹配（%s）", type(exc).__name__)
         else:
@@ -148,14 +153,16 @@ def index_lore() -> None:
     print("lore 索引完成")
 
 
-def search_lore(user_text: str, k: int = 3) -> list[dict]:
+def search_lore(user_text: str, k: int = 3, *,
+                embed: Callable[[str], list[float]] | None = None) -> list[dict]:
     """按语义找最相关的 k 条 lore，返回 [{"category":..., "text":...}]。
 
     category 有用：传闻要加"听人说"前缀，带分类 LLM 才知道哪条是传闻。
     """
     try:
+        vector = (embed or get_embedding)(user_text)
         col = get_lore_collection()
-        result = col.query(query_embeddings=[get_embedding(user_text)], n_results=k)
+        result = col.query(query_embeddings=[vector], n_results=k)
     except (OpenAIError, OSError, ValueError, TypeError) as exc:
         logger.warning("世界观向量检索暂时不可用（%s）", type(exc).__name__)
         terms = _terms(user_text)

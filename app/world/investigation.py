@@ -152,7 +152,8 @@ def edit_clue(save_id: int, action_id: str, source_event_id: int | None,
 
 
 def interpret_clues(save_id: int, action_id: str, source_event_id: int | None,
-                    reports: list[ClueReport], withdrawals: list[ClueWithdrawal]) -> dict:
+                    reports: list[ClueReport], withdrawals: list[ClueWithdrawal], *,
+                    allowed_clue_ids: set[int] | None = None) -> dict:
     """使用带原话的分类提案更新调查手记，一轮内的多条变更一起提交。"""
     args = {"source": source_event_id, "reports": [report.model_dump() for report in reports],
             "withdrawals": [item.model_dump() for item in withdrawals]}
@@ -184,6 +185,7 @@ def interpret_clues(save_id: int, action_id: str, source_event_id: int | None,
                 return {"ok": False, "code": "quote_not_in_player_turn"}
             clue = session.get(QuestClue, item.clue_id)
             if (clue is None or clue.save_id != save_id or clue.kind == "letter"
+                    or (allowed_clue_ids is not None and clue.id not in allowed_clue_ids)
                     or clue.correction_event_id is not None or quote == clue.quote
                     or QUESTION_OR_HYPOTHESIS.search(quote)):
                 return {"ok": False, "code": "unclear_correction"}

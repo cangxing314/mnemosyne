@@ -155,6 +155,32 @@ class QuestClue(Base):
     supports_direction: Mapped[bool] = mapped_column(default=False)
 
 
+class ForgeStock(Base):
+    """存档里的可用铁料、预留铁料和唯一一份待确认报价。"""
+
+    __tablename__ = "forge_stock"
+
+    save_id: Mapped[int] = mapped_column(ForeignKey("saves.id"), primary_key=True, autoincrement=False)
+    available_iron: Mapped[int] = mapped_column(Integer)
+    reserved_iron: Mapped[int] = mapped_column(Integer)
+    pending_quote_id: Mapped[str | None] = mapped_column(String(128))
+
+
+class ForgeOrder(Base):
+    """已排期的工单，可通过报价回执追查玩家原话。"""
+
+    __tablename__ = "forge_orders"
+    __table_args__ = (UniqueConstraint("save_id", "quote_id", name="uq_forge_order_quote"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    save_id: Mapped[int] = mapped_column(ForeignKey("saves.id"), index=True)
+    work_key: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16))
+    delivery_day: Mapped[int] = mapped_column(Integer)
+    price: Mapped[int] = mapped_column(Integer)
+    quote_id: Mapped[str | None] = mapped_column(String(128))
+
+
 class TurnLog(Base):
     __tablename__ = "turn_log"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

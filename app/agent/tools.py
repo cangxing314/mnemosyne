@@ -18,6 +18,7 @@ from langchain_core.tools import tool
 from app.agent.config import turn_config
 from app.memory.vectorstore import retrieve, search_lore
 from app.world.commission import offer_commission
+from app.world.forge import WorkKey, quote_work
 from app.world.investigation import (
     ClueReport, ClueWithdrawal, edit_clue, followup_letter, interpret_clues, verify_letter,
 )
@@ -29,7 +30,8 @@ from app.world.state import (
 
 
 def make_tools(player_id: int, ablation: dict | None = None, *, request_id: str | None = None,
-               source_event_id: int | None = None, memory_ids: set[int] | None = None) -> list:
+               source_event_id: int | None = None, memory_ids: set[int] | None = None,
+               evidence_conversation: str | None = None, clue_ids: set[int] | None = None) -> list:
     """按玩家和本轮证据装配工具。"""
     turn_id = request_id or uuid4().hex
     config = turn_config(ablation)
@@ -40,7 +42,9 @@ def make_tools(player_id: int, ablation: dict | None = None, *, request_id: str 
     @tool
     def tool_get_world_state() -> str:
         """查询铁匠铺当前的世界状态：与玩家的关系、物品清单、任务进度。"""
-        return json.dumps(get_world_state(player_id), ensure_ascii=False)
+        state = get_world_state(player_id, evidence_conversation=evidence_conversation,
+                                current_event_id=source_event_id)
+        return json.dumps(state, ensure_ascii=False)
 
     @tool
     def tool_search_lore(user_text: str) -> str:
@@ -51,7 +55,7 @@ def make_tools(player_id: int, ablation: dict | None = None, *, request_id: str 
     def tool_recall_memory(user_text: str) -> str:
         """检索关于当前玩家的长期记忆（玩家之前说过的话、偏好）。
         user_text 填玩家本轮的完整原话，原样传入。"""
-        if config["architecture"] == "naive":
+        if config["architecture"] == "naive" or not config["cross_session_memory"]:
             return "[]"
         memories = retrieve(
             user_text, str(player_id), k=config["memory_limit"],
@@ -83,7 +87,7 @@ def make_tools(player_id: int, ablation: dict | None = None, *, request_id: str 
     ) -> str:
         """逐条提交阿福调查的见闻和更正。引用本轮原话，分开目击、转述与不确定。"""
         result = interpret_clues(player_id, action_id("interpret_clues"), source_event_id,
-                                 reports or [], withdrawals or [])
+                                 reports or [], withdrawals or [], allowed_clue_ids=clue_ids)
         return json.dumps(result, ensure_ascii=False)
 
     @tool
@@ -102,6 +106,19 @@ def make_tools(player_id: int, ablation: dict | None = None, *, request_id: str 
         return json.dumps(offer_commission(player_id, action_id("offer_commission")), ensure_ascii=False)
 
     @tool
+    def tool_quote_forge_order(
+        work_key: WorkKey,
+        quote: Annotated[str, Field(min_length=1, max_length=2000, description="本轮完整的工单要求原话")],
+        max_copper: Annotated[int | None, Field(ge=0, description="预算上限，单位铜币")] = None,
+        due_day: Annotated[Literal[0, 1] | None, Field(description="最晚交货，0 是今日，1 是明日")] = None,
+        pause_order_id: Annotated[int | None, Field(ge=1, description="明确要求暂缓的已排期旧单编号")] = None,
+    ) -> str:
+        """给新打铁匕首或修镰刀报价。旧单和库存只有玩家在工单面板确认后才改变。"""
+        result = quote_work(player_id, action_id("quote_forge_order"), source_event_id, work_key=work_key,
+                            quote=quote, max_copper=max_copper, due_day=due_day, pause_order_id=pause_order_id)
+        return json.dumps(result, ensure_ascii=False)
+
+    @tool
     def tool_update_relationship(delta: Annotated[int, Field(ge=-10, le=10)], reason: str) -> str:
         """调整对玩家的信任值。delta 是变化量（正=更信任，负=更警惕），
         范围 -10 到 10。reason 说明为什么。"""
@@ -117,5 +134,6 @@ def make_tools(player_id: int, ablation: dict | None = None, *, request_id: str 
         tool_followup_letter,
         tool_verify_letter,
         tool_offer_commission,
+        tool_quote_forge_order,
         tool_update_relationship
     ]

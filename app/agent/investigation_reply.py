@@ -2,6 +2,7 @@
 
 import re
 
+from app.agent.forge_reply import forge_quote_reply
 from app.world.commission import EVIDENCE_OFFER, REPLIES
 
 ACTION_REPLIES = {
@@ -55,6 +56,10 @@ def grounded_reply(state: dict) -> tuple[str, str] | None:
         tool = step["tool"]
         result = step["result"]
         code = result.get("code")
+        if tool == "tool_quote_forge_order":
+            reply = forge_quote_reply(result)
+            if reply is not None:
+                return reply, code
         if tool == "tool_offer_commission" and code == "offered":
             return EVIDENCE_OFFER, code
         if tool == "tool_offer_commission" and code in REPLIES:

@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import time
+from functools import cache
 from typing import TypedDict
 from uuid import uuid4
 
@@ -23,13 +24,14 @@ from langchain_core.utils.json_schema import dereference_refs
 from app.agent.config import turn_config
 from app.agent.investigation_reply import grounded_reply, guard_unconfirmed_handoff, guided_intent
 from app.agent.prompts import (GOAL_PROMPT, NO_TOOL_RULE, REFLECT_PROMPT,
-                               SUMMARIZE_PROMPT, SYSTEM_PROMPT, TOOL_RULES)
+                               SUMMARIZE_PROMPT, SYSTEM_PROMPT, TOOL_RULES, VOICE_REPLY_RULE)
 from app.agent.rules import CLUE_TRUST, judge_relationship_change
 from app.agent.tools import make_tools
 from app.agent.trace import log_turn
 from app.memory.sources import record_player_turn
 from app.memory.store import find_active, list_active, save_facts
-from app.memory.vectorstore import search_lore, retrieve
+from app.memory import vectorstore
+from app.memory.vectorstore import retrieve, search_lore
 from app.world.commission import REPLIES, offer_commission, process_commission
 from app.world.investigation import introduce_apprentice, verify_letter
 from app.world.models import get_engine
@@ -67,6 +69,7 @@ class GraphState(TypedDict):
     """
     player_id: int
     user_message: str
+    voice_input: bool
     request_id: str
     conversation_key: str | None
     source_event_id: int | None
@@ -88,17 +91,20 @@ class GraphState(TypedDict):
     tool_call: dict | None
     tool_result: str
     npc_reply: str
+    direct_voice_reply: str
     llm_ms: int
     llm_tokens: int
 
 
 def new_turn_state(player_id: int, user_message: str, round_no: int,
                    history: list[str], ablation: dict | None = None,
-                   *, request_id: str | None = None, conversation_key: str | None = None) -> dict:
+                   *, request_id: str | None = None, conversation_key: str | None = None,
+                   voice_input: bool = False) -> dict:
     """组装传入状态图的本轮输入。"""
     return {
         "player_id": player_id,
         "user_message": user_message,
+        "voice_input": voice_input,
         "request_id": request_id or uuid4().hex,
         "conversation_key": conversation_key,
         "turn": 0,
@@ -163,21 +169,34 @@ def respond_guided(state: GraphState) -> dict:
             "llm_ms": 0, "llm_tokens": 0}
 
 
+def _evidence_conversation(state: GraphState) -> str | None:
+    if state.get("ablation", {}).get("cross_session_memory", True):
+        return None
+    return state.get("conversation_key") or ""
+
+
+def _turn_world_state(state: GraphState) -> dict:
+    return get_world_state(state["player_id"], evidence_conversation=_evidence_conversation(state),
+                           current_event_id=state.get("source_event_id"))
+
+
 def perceive(state: GraphState) -> dict:
     """装配节点：世界快照 + 生效记忆 + 本轮 lore，都转成文本行存进 state。
 
     summary 虽然也在记忆表里，但要单独拎出来——它是压缩过的背景，混进逐条原文
     里会被模型当成原话引用。
     """
-    world_snapshot = get_world_state(state["player_id"])
+    world_snapshot = _turn_world_state(state)
     ablation = turn_config(state.get("ablation"))
     user_id = str(state["player_id"])
-    if ablation["architecture"] == "naive":
+    # 玩家记忆和镇上知识对同一句话使用同一个向量。
+    embed = cache(vectorstore.get_embedding)
+    if ablation["architecture"] == "naive" or not ablation["cross_session_memory"]:
         memories = []
     elif ablation["memory_source"] == "retrieve":
         memories = retrieve(
             state["user_message"], user_id, k=ablation["memory_limit"],
-            time_decay=ablation["time_decay"], importance=ablation["importance"],
+            time_decay=ablation["time_decay"], importance=ablation["importance"], embed=embed,
         )
     else:
         with Session(get_engine()) as session:
@@ -190,7 +209,7 @@ def perceive(state: GraphState) -> dict:
         else:
             mem_lines.append(f"· {m.key}：{m.content_raw}")
     memories_text = "\n".join(mem_lines)
-    lore_hits = search_lore(state["user_message"], k=3)
+    lore_hits = search_lore(state["user_message"], k=3, embed=embed)
     lore_text = "\n".join(x["text"] for x in lore_hits)
     return {
         "ablation": ablation,
@@ -207,6 +226,7 @@ def perceive(state: GraphState) -> dict:
         "tool_result": "",
         "tool_call": None,
         "npc_reply": "",
+        "direct_voice_reply": "",
         "llm_ms": 0,
         "llm_tokens": 0,
     }
@@ -247,6 +267,8 @@ def build_context(state: GraphState) -> str:
 {state["lore_text"]}"""
     ctx += "\n\n【可引用的记忆编号】\n" + json.dumps(state.get("memory_evidence", []), ensure_ascii=False)
     ctx += "\n\n【有效任务线索】\n" + json.dumps(world_snapshot.get("evidence", []), ensure_ascii=False)
+    if world_snapshot.get("forge"):
+        ctx += "\n\n【工单与铁料】\n" + json.dumps(world_snapshot["forge"], ensure_ascii=False)
     if state.get("tool_steps"):
         ctx += "\n\n【本轮工具回执，按顺序】\n" + json.dumps(state["tool_steps"], ensure_ascii=False)
     elif state.get("tool_result"):
@@ -283,17 +305,24 @@ def _turn_tools(state: GraphState):
         state["player_id"], state.get("ablation"), request_id=state.get("request_id"),
         source_event_id=state.get("source_event_id"),
         memory_ids={memory["id"] for memory in state.get("memory_evidence", [])},
+        evidence_conversation=_evidence_conversation(state),
+        clue_ids={clue["id"] for clue in state.get("world_snapshot", {}).get("evidence", [])},
     )
 
 
 def decide(state: GraphState) -> dict:
     """调工具还是直接回复。有 tool_calls 就存进 state，没有就留 None 走 respond。"""
+    if "tool_quote_forge_order" in state.get("used_tools", []):
+        return {"tool_call": None}
     tools_openai = [
         langchain_to_openai(tool)
         for tool in _turn_tools(state)
     ]
+    system = SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT + "\n\n" + TOOL_RULES
+    if state.get("voice_input") and not state.get("turn"):
+        system += "\n\n需要工具时先调用工具。能直接回答时，按以下格式给出完整台词。\n" + VOICE_REPLY_RULE
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT + "\n\n" + TOOL_RULES},
+        {"role": "system", "content": system},
         {"role": "user", "content": build_context(state) + "\n\n【玩家本轮的话】\n" + state["user_message"]},
     ]
     # decide 在回环里会跑多次，这里的耗时和 token 是累加到 state 上的，不是覆盖
@@ -302,7 +331,9 @@ def decide(state: GraphState) -> dict:
                                           messages=messages, tools=tools_openai)
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     used_tokens = resp.usage.total_tokens if resp.usage else 0
-    tc = resp.choices[0].message.tool_calls
+    choice = resp.choices[0]
+    tc = choice.message.tool_calls
+    direct_reply = ""
     if tc:
         try:
             args = json.loads(tc[0].function.arguments)
@@ -311,7 +342,9 @@ def decide(state: GraphState) -> dict:
         tool_call = {"name": tc[0].function.name, "args": args}
     else:
         tool_call = None
-    return {"tool_call": tool_call,
+        if state.get("voice_input") and not state.get("turn") and choice.finish_reason == "stop":
+            direct_reply = (choice.message.content or "").strip()
+    return {"tool_call": tool_call, "direct_voice_reply": direct_reply,
             "llm_ms": state.get("llm_ms", 0) + elapsed_ms,
             "llm_tokens": state.get("llm_tokens", 0) + used_tokens}
 
@@ -354,7 +387,7 @@ def _tool_update(state: GraphState, name: str, payload) -> dict:
     }
     if name in {"tool_update_quest", "tool_interpret_clues", "tool_verify_letter", "tool_offer_commission",
                 "tool_transfer_item", "tool_update_relationship"} and result.get("ok"):
-        update["world_snapshot"] = get_world_state(state["player_id"])
+        update["world_snapshot"] = _turn_world_state(state)
     if name == "tool_recall_memory" and isinstance(payload, list):
         known = {entry["id"]: entry for entry in state.get("memory_evidence", [])}
         known.update({entry["id"]: entry for entry in payload})
@@ -400,11 +433,25 @@ def respond(state: GraphState) -> dict:
         get_stream_writer()({"reply_done": reply})
         return {"npc_reply": reply, "decision_outcome": outcome}
 
+    buffer_investigation = any(topic in state.get("user_message", "") for topic in (
+        "阿福", "铜牌", "孙六", "回信", "黑斗篷", "信物", "牌子",
+    ))
+    direct_reply = state.get("direct_voice_reply", "")
+    if (direct_reply and not state.get("tool_steps") and not buffer_investigation
+            and re.fullmatch(r'“[^“”<>\n]{1,72}”(?:\s*（[^（）“”<>\n]{1,24}）)?', direct_reply)
+            and _strip_tool_text(direct_reply) == direct_reply):
+        # 工具判定已生成完整台词时，直接送出这一轮的回复。
+        get_stream_writer()({"reply_done": direct_reply})
+        return {"npc_reply": direct_reply, "decision_outcome": "dialogue"}
+
     context = build_context(state)
     user_content = context + "\n\n【玩家本轮的话】\n" + state["user_message"]
+    system = SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT + "\n\n" + NO_TOOL_RULE
+    if state.get("voice_input"):
+        system += "\n\n" + VOICE_REPLY_RULE
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + GOAL_PROMPT + "\n\n" + NO_TOOL_RULE},
-        {"role": "user", "content": user_content}
+        {"role": "system", "content": system},
+        {"role": "user", "content": user_content},
     ]
 
     # 逐块广播、同时攒全文。流式默认不返回用量，stream_usage=True 才拿得到
@@ -419,9 +466,6 @@ def respond(state: GraphState) -> dict:
         timeout=MODEL_TIMEOUT,          # 流式最容易挂住不回，超时必须给
         max_retries=MODEL_RETRIES,
     )
-    buffer_investigation = any(topic in state.get("user_message", "") for topic in (
-        "阿福", "铜牌", "孙六", "回信", "黑斗篷", "信物", "牌子",
-    ))
     start = time.perf_counter()
     for chunk in llm.stream(messages):
         token = chunk.content or ""
@@ -611,7 +655,7 @@ def reflect(state: GraphState) -> dict:
 def _decision_trace(state: GraphState) -> dict:
     fields = ("ok", "code", "action_id", "memory_id", "memory_version", "memory_source_event_id",
               "id", "source_event_id", "correction_event_id", "clue_ids", "stage", "holder", "item_key",
-              "letter_status", "retracted_clue_ids", "recorded_kinds")
+              "letter_status", "retracted_clue_ids", "recorded_kinds", "quote_id", "price", "delivery_day")
     steps = [
         {"tool": step["tool"], **{key: step["result"][key] for key in fields if key in step["result"]}}
         for step in state.get("tool_steps", [])

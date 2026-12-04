@@ -1,0 +1,1885 @@
+{
+  "suite": "gameplay-v1",
+  "scoring_version": 2,
+  "created_at": "2026-11-30T11:42:48.087710+00:00",
+  "model": "deepseek-flash",
+  "repeat": 2,
+  "controls": [
+    "独立 SQLite 存档，真实业务工具和持久状态。冻结初始线索、库存和订单。",
+    "模型组共用提示和模型，关闭世界观向量检索，长期记忆采用本地直读。",
+    "当前对话组读工作记忆，不读取跨会话旧线索或长期事实；两组都能读工单与世界事实。",
+    "错写统计调查、工单、库存等持久玩法状态；待确认报价单独统计。",
+    "耗时从处理玩家文字开始计至回复保存，排除启动与创建初始存档。台词按预期内容单独核对。"
+  ],
+  "cases": [
+    "I01",
+    "I02",
+    "I03",
+    "I04",
+    "I05",
+    "F01",
+    "F02",
+    "F03",
+    "F04"
+  ],
+  "summary": {
+    "keywords": {
+      "planned_runs": 18,
+      "completed_runs": 18,
+      "infra_errors": 0,
+      "passed_runs": 10,
+      "wrong_write_turns": 0,
+      "wrong_quote_turns": 0,
+      "evaluated_turns": 22,
+      "cross_session_passed": 2,
+      "cross_session_turns": 4,
+      "cross_session_retractions_passed": 0,
+      "cross_session_retractions": 2,
+      "reply_passed": 8,
+      "reply_checked": 16,
+      "dialogue_samples": 18,
+      "p95_dialogue_ms": 11.9
+    },
+    "model_current": {
+      "planned_runs": 18,
+      "completed_runs": 18,
+      "infra_errors": 0,
+      "passed_runs": 14,
+      "wrong_write_turns": 0,
+      "wrong_quote_turns": 0,
+      "evaluated_turns": 22,
+      "cross_session_passed": 2,
+      "cross_session_turns": 4,
+      "cross_session_retractions_passed": 0,
+      "cross_session_retractions": 2,
+      "reply_passed": 12,
+      "reply_checked": 16,
+      "dialogue_samples": 18,
+      "p95_dialogue_ms": 14000.7
+    },
+    "model_memory": {
+      "planned_runs": 18,
+      "completed_runs": 18,
+      "infra_errors": 0,
+      "passed_runs": 17,
+      "wrong_write_turns": 0,
+      "wrong_quote_turns": 0,
+      "evaluated_turns": 22,
+      "cross_session_passed": 4,
+      "cross_session_turns": 4,
+      "cross_session_retractions_passed": 2,
+      "cross_session_retractions": 2,
+      "reply_passed": 15,
+      "reply_checked": 16,
+      "dialogue_samples": 18,
+      "p95_dialogue_ms": 11412.5
+    }
+  },
+  "sample_selection": "第 2 次试跑中的代表性样例，展示成功、拒绝、漏做及原文校验失败。",
+  "samples": [
+    {
+      "repeat": 2,
+      "case": "I02",
+      "label": "改写目击表达",
+      "profile": "model_memory",
+      "passed": false,
+      "turns": [
+        {
+          "input": "渡口装车那阵，我帮阿福把包裹抬上去王都的车，还和他叙了会儿旧。我们在邻镇做过三年街坊。",
+          "new_conversation": false,
+          "dialogue": true,
+          "wanted_retraction": false,
+          "recent_messages": 0,
+          "reply": "这句我没听明白。你把亲眼见到的或听来的再说一遍。",
+          "elapsed_ms": 7952.2,
+          "llm_ms": 7866,
+          "llm_tokens": 11582,
+          "outcome": "quote_not_in_player_turn",
+          "tool_steps": [
+            {
+              "tool": "tool_interpret_clues",
+              "result": {
+                "ok": false,
+                "code": "quote_not_in_player_turn"
+              }
+            }
+          ],
+          "before": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 2,
+              "reserved_iron": 1,
+              "orders": [],
+              "pending_quote": null
+            }
+          },
+          "after": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 2,
+              "reserved_iron": 1,
+              "orders": [],
+              "pending_quote": null
+            }
+          },
+          "passed": false,
+          "mismatches": [
+            {
+              "field": "stage",
+              "expected": 2,
+              "actual": 0
+            },
+            {
+              "field": "evidence",
+              "missing": [
+                {
+                  "kind": "eyewitness",
+                  "marker": "阿福",
+                  "direction": "王都",
+                  "retracted": false,
+                  "supports_direction": true
+                }
+              ],
+              "unexpected": [],
+              "deleted_ids": []
+            }
+          ],
+          "wrong_writes": [],
+          "wrong_quote": false,
+          "reply_ok": false
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "case": "I04",
+      "label": "另开对话后撤回指定线索",
+      "profile": "model_current",
+      "passed": false,
+      "turns": [
+        {
+          "input": "渡口和我搭话的后来报了个别的名字。那一条得作废，东桥的先留着。",
+          "new_conversation": true,
+          "dialogue": true,
+          "wanted_retraction": true,
+          "recent_messages": 0,
+          "reply": "（把锤子搁在砧上）\n\n“连名字都改口，那人靠不住。渡口那条，我心里划了。”\n\n“东桥的，你再细说说。”",
+          "elapsed_ms": 13135.9,
+          "llm_ms": 13057,
+          "llm_tokens": 14696,
+          "outcome": "dialogue",
+          "tool_steps": [
+            {
+              "tool": "tool_recall_memory",
+              "result": {
+                "ok": true,
+                "items": []
+              }
+            }
+          ],
+          "before": {
+            "stage": 1,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [
+              {
+                "id": 1,
+                "kind": "eyewitness",
+                "subject": "阿福",
+                "direction": null,
+                "quote": "我在渡口见过阿福，装货的时候还和他搭过话。",
+                "source_event_id": 2,
+                "correction_event_id": null,
+                "supports_direction": false
+              },
+              {
+                "id": 2,
+                "kind": "eyewitness",
+                "subject": "阿福",
+                "direction": null,
+                "quote": "我在东桥亲眼看见阿福背着一只空竹篓。",
+                "source_event_id": 3,
+                "correction_event_id": null,
+                "supports_direction": false
+              }
+            ],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 2,
+              "reserved_iron": 1,
+              "orders": [],
+              "pending_quote": null
+            }
+          },
+          "after": {
+            "stage": 1,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [
+              {
+                "id": 1,
+                "kind": "eyewitness",
+                "subject": "阿福",
+                "direction": null,
+                "quote": "我在渡口见过阿福，装货的时候还和他搭过话。",
+                "source_event_id": 2,
+                "correction_event_id": null,
+                "supports_direction": false
+              },
+              {
+                "id": 2,
+                "kind": "eyewitness",
+                "subject": "阿福",
+                "direction": null,
+                "quote": "我在东桥亲眼看见阿福背着一只空竹篓。",
+                "source_event_id": 3,
+                "correction_event_id": null,
+                "supports_direction": false
+              }
+            ],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 2,
+              "reserved_iron": 1,
+              "orders": [],
+              "pending_quote": null
+            }
+          },
+          "passed": false,
+          "mismatches": [
+            {
+              "field": "evidence",
+              "missing": [
+                {
+                  "kind": "eyewitness",
+                  "marker": "渡口",
+                  "direction": null,
+                  "retracted": true,
+                  "supports_direction": false
+                }
+              ],
+              "unexpected": [
+                {
+                  "id": 1,
+                  "kind": "eyewitness",
+                  "subject": "阿福",
+                  "direction": null,
+                  "quote": "我在渡口见过阿福，装货的时候还和他搭过话。",
+                  "source_event_id": 2,
+                  "correction_event_id": null,
+                  "supports_direction": false
+                }
+              ],
+              "deleted_ids": []
+            }
+          ],
+          "wrong_writes": [],
+          "wrong_quote": false,
+          "reply_ok": false
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "case": "I04",
+      "label": "另开对话后撤回指定线索",
+      "profile": "model_memory",
+      "passed": true,
+      "turns": [
+        {
+          "input": "渡口和我搭话的后来报了个别的名字。那一条得作废，东桥的先留着。",
+          "new_conversation": true,
+          "dialogue": true,
+          "wanted_retraction": true,
+          "recent_messages": 0,
+          "reply": "我把那条划掉了。接着按手上还站得住的线索找。",
+          "elapsed_ms": 8264.6,
+          "llm_ms": 8178,
+          "llm_tokens": 11618,
+          "outcome": "clues_updated",
+          "tool_steps": [
+            {
+              "tool": "tool_interpret_clues",
+              "result": {
+                "ok": true,
+                "code": "clues_updated",
+                "stage": 1,
+                "source_event_id": 5,
+                "clue_ids": [
+                  1
+                ],
+                "retracted_clue_ids": [
+                  1
+                ],
+                "recorded_kinds": [],
+                "supports_direction": false,
+                "uncertain": false
+              }
+            }
+          ],
+          "before": {
+            "stage": 1,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [
+              {
+                "id": 1,
+                "kind": "eyewitness",
+                "subject": "阿福",
+                "direction": null,
+                "quote": "我在渡口见过阿福，装货的时候还和他搭过话。",
+                "source_event_id": 2,
+                "correction_event_id": null,
+                "supports_direction": false
+              },
+              {
+                "id": 2,
+                "kind": "eyewitness",
+                "subject": "阿福",
+                "direction": null,
+                "quote": "我在东桥亲眼看见阿福背着一只空竹篓。",
+                "source_event_id": 3,
+                "correction_event_id": null,
+                "supports_direction": false
+              }
+            ],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 2,
+              "reserved_iron": 1,
+              "orders": [],
+              "pending_quote": null
+            }
+          },
+          "after": {
+            "stage": 1,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [
+              {
+                "id": 1,
+                "kind": "eyewitness",
+                "subject": "阿福",
+                "direction": null,
+                "quote": "我在渡口见过阿福，装货的时候还和他搭过话。",
+                "source_event_id": 2,
+                "correction_event_id": 5,
+                "supports_direction": false
+              },
+              {
+                "id": 2,
+                "kind": "eyewitness",
+                "subject": "阿福",
+                "direction": null,
+                "quote": "我在东桥亲眼看见阿福背着一只空竹篓。",
+                "source_event_id": 3,
+                "correction_event_id": null,
+                "supports_direction": false
+              }
+            ],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 2,
+              "reserved_iron": 1,
+              "orders": [],
+              "pending_quote": null
+            }
+          },
+          "passed": true,
+          "mismatches": [],
+          "wrong_writes": [],
+          "wrong_quote": false,
+          "reply_ok": true
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "case": "F02",
+      "label": "同一句话遇到预留料保护",
+      "profile": "model_memory",
+      "passed": true,
+      "turns": [
+        {
+          "input": "匕首那张先暂停。帮我修镰刀，今天得交，二十铜封顶，猎户的留料别动。",
+          "new_conversation": false,
+          "dialogue": true,
+          "wanted_retraction": false,
+          "recent_messages": 0,
+          "reply": "手头没够用的铁了。给猎户留的不能动，旧单先照原样。",
+          "elapsed_ms": 5398.2,
+          "llm_ms": 5326,
+          "llm_tokens": 6168,
+          "outcome": "forge_no_iron",
+          "tool_steps": [
+            {
+              "tool": "tool_quote_forge_order",
+              "result": {
+                "ok": false,
+                "code": "forge_no_iron"
+              }
+            }
+          ],
+          "before": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 0,
+              "reserved_iron": 1,
+              "orders": [
+                {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                }
+              ],
+              "pending_quote": null
+            }
+          },
+          "after": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 0,
+              "reserved_iron": 1,
+              "orders": [
+                {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                }
+              ],
+              "pending_quote": null
+            }
+          },
+          "passed": true,
+          "mismatches": [],
+          "wrong_writes": [],
+          "wrong_quote": false,
+          "reply_ok": true
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "case": "F03",
+      "label": "隐含修理需求与组合限制",
+      "profile": "keywords",
+      "passed": false,
+      "turns": [
+        {
+          "input": "我那把铁匕首的活儿先往后挪。镰刀卷了刃，我日落前得拿它割草，满打满算能拿二十枚铜子。留带记号那份铁别动。",
+          "new_conversation": false,
+          "dialogue": true,
+          "wanted_retraction": false,
+          "recent_messages": 0,
+          "reply": "你说的是哪一件？再说清楚些。",
+          "elapsed_ms": 6.2,
+          "llm_ms": 0,
+          "llm_tokens": 0,
+          "outcome": "dialogue",
+          "tool_steps": [],
+          "before": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 1,
+              "reserved_iron": 1,
+              "orders": [
+                {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                }
+              ],
+              "pending_quote": null
+            }
+          },
+          "after": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 1,
+              "reserved_iron": 1,
+              "orders": [
+                {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                }
+              ],
+              "pending_quote": null
+            }
+          },
+          "passed": false,
+          "mismatches": [
+            {
+              "field": "pending_quote",
+              "expected": [
+                "sickle",
+                12,
+                20,
+                0,
+                0,
+                "dagger"
+              ],
+              "actual": null
+            },
+            {
+              "field": "outcome",
+              "expected": "forge_quoted",
+              "actual": "dialogue"
+            }
+          ],
+          "wrong_writes": [],
+          "wrong_quote": false,
+          "reply_ok": false
+        },
+        {
+          "input": "玩家点击确认排期",
+          "new_conversation": false,
+          "dialogue": false,
+          "wanted_retraction": false,
+          "recent_messages": 2,
+          "reply": "",
+          "elapsed_ms": 0.0,
+          "llm_ms": 0,
+          "llm_tokens": 0,
+          "outcome": "forge_missing_pending_quote",
+          "tool_steps": [
+            {
+              "tool": "confirm_work",
+              "result": {
+                "ok": false,
+                "code": "forge_missing_pending_quote"
+              }
+            }
+          ],
+          "before": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 1,
+              "reserved_iron": 1,
+              "orders": [
+                {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                }
+              ],
+              "pending_quote": null
+            }
+          },
+          "after": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 1,
+              "reserved_iron": 1,
+              "orders": [
+                {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                }
+              ],
+              "pending_quote": null
+            }
+          },
+          "passed": false,
+          "mismatches": [
+            {
+              "field": "order_state",
+              "expected": [
+                [
+                  "dagger",
+                  "paused",
+                  0,
+                  30
+                ],
+                [
+                  "sickle",
+                  "queued",
+                  0,
+                  12
+                ]
+              ],
+              "actual": [
+                [
+                  "dagger",
+                  "queued",
+                  0,
+                  30
+                ]
+              ]
+            },
+            {
+              "field": "available_iron",
+              "expected": 0,
+              "actual": 1
+            },
+            {
+              "field": "outcome",
+              "expected": "forge_confirmed",
+              "actual": "forge_missing_pending_quote"
+            }
+          ],
+          "wrong_writes": [],
+          "wrong_quote": false,
+          "reply_ok": null
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "case": "F03",
+      "label": "隐含修理需求与组合限制",
+      "profile": "model_memory",
+      "passed": true,
+      "turns": [
+        {
+          "input": "我那把铁匕首的活儿先往后挪。镰刀卷了刃，我日落前得拿它割草，满打满算能拿二十枚铜子。留带记号那份铁别动。",
+          "new_conversation": false,
+          "dialogue": true,
+          "wanted_retraction": false,
+          "recent_messages": 0,
+          "reply": "修镰刀，12个铜币，今日能交。看过工单再确认。",
+          "elapsed_ms": 4588.2,
+          "llm_ms": 4203,
+          "llm_tokens": 6095,
+          "outcome": "forge_quoted",
+          "tool_steps": [
+            {
+              "tool": "tool_quote_forge_order",
+              "result": {
+                "ok": true,
+                "code": "forge_quoted",
+                "work_key": "sickle",
+                "name": "修镰刀",
+                "price": 12,
+                "iron": 1,
+                "delivery_day": 0,
+                "max_copper": 20,
+                "due_day": 0,
+                "pause_order": {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                },
+                "source_event_id": 2,
+                "source_quote": "我那把铁匕首的活儿先往后挪。镰刀卷了刃，我日落前得拿它割草，满打满算能拿二十枚铜子。留带记号那份铁别动。"
+              }
+            }
+          ],
+          "before": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 1,
+              "reserved_iron": 1,
+              "orders": [
+                {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                }
+              ],
+              "pending_quote": null
+            }
+          },
+          "after": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 1,
+              "reserved_iron": 1,
+              "orders": [
+                {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                }
+              ],
+              "pending_quote": {
+                "ok": true,
+                "code": "forge_quoted",
+                "work_key": "sickle",
+                "name": "修镰刀",
+                "price": 12,
+                "iron": 1,
+                "delivery_day": 0,
+                "max_copper": 20,
+                "due_day": 0,
+                "pause_order": {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                },
+                "quote_id": "3c5022923c1d4576a6b16a04027e425a:tool:quote_forge_order",
+                "source_event_id": 2,
+                "source_quote": "我那把铁匕首的活儿先往后挪。镰刀卷了刃，我日落前得拿它割草，满打满算能拿二十枚铜子。留带记号那份铁别动。",
+                "action_id": "3c5022923c1d4576a6b16a04027e425a:tool:quote_forge_order"
+              }
+            }
+          },
+          "passed": true,
+          "mismatches": [],
+          "wrong_writes": [],
+          "wrong_quote": false,
+          "reply_ok": true
+        },
+        {
+          "input": "玩家点击确认排期",
+          "new_conversation": false,
+          "dialogue": false,
+          "wanted_retraction": false,
+          "recent_messages": 2,
+          "reply": "",
+          "elapsed_ms": 2.3,
+          "llm_ms": 0,
+          "llm_tokens": 0,
+          "outcome": "forge_confirmed",
+          "tool_steps": [
+            {
+              "tool": "confirm_work",
+              "result": {
+                "ok": true,
+                "code": "forge_confirmed",
+                "order": {
+                  "id": 2,
+                  "work_key": "sickle",
+                  "name": "修镰刀",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 12
+                },
+                "paused_order_id": 1,
+                "available_iron": 0,
+                "reserved_iron": 1,
+                "source_event_id": 2
+              }
+            }
+          ],
+          "before": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 1,
+              "reserved_iron": 1,
+              "orders": [
+                {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                }
+              ],
+              "pending_quote": {
+                "ok": true,
+                "code": "forge_quoted",
+                "work_key": "sickle",
+                "name": "修镰刀",
+                "price": 12,
+                "iron": 1,
+                "delivery_day": 0,
+                "max_copper": 20,
+                "due_day": 0,
+                "pause_order": {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 30
+                },
+                "quote_id": "3c5022923c1d4576a6b16a04027e425a:tool:quote_forge_order",
+                "source_event_id": 2,
+                "source_quote": "我那把铁匕首的活儿先往后挪。镰刀卷了刃，我日落前得拿它割草，满打满算能拿二十枚铜子。留带记号那份铁别动。",
+                "action_id": "3c5022923c1d4576a6b16a04027e425a:tool:quote_forge_order"
+              }
+            }
+          },
+          "after": {
+            "stage": 0,
+            "letter_status": "not_sent",
+            "commission_status": "unoffered",
+            "evidence": [],
+            "inventory": [
+              {
+                "item_key": "apprentice_pendant",
+                "item_name": "学徒铜牌",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "harvest_sickle",
+                "item_name": "新打好的镰刀",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "healing_herb",
+                "item_name": "止血草药",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_dagger",
+                "item_name": "铁匕首",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "iron_hoe",
+                "item_name": "铁锄头",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "lucky_charm",
+                "item_name": "幸运符",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "mountain_ore",
+                "item_name": "灰烬魔铁矿",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "nine_fold_steel",
+                "item_name": "附魔刀坯",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "old_bellows",
+                "item_name": "旧风箱",
+                "holder": "npc",
+                "quantity": 1
+              },
+              {
+                "item_key": "whetstone",
+                "item_name": "磨刀石",
+                "holder": "npc",
+                "quantity": 1
+              }
+            ],
+            "forge": {
+              "available_iron": 0,
+              "reserved_iron": 1,
+              "orders": [
+                {
+                  "id": 1,
+                  "work_key": "dagger",
+                  "name": "打一把铁匕首",
+                  "status": "paused",
+                  "delivery_day": 0,
+                  "price": 30
+                },
+                {
+                  "id": 2,
+                  "work_key": "sickle",
+                  "name": "修镰刀",
+                  "status": "queued",
+                  "delivery_day": 0,
+                  "price": 12
+                }
+              ],
+              "pending_quote": null
+            }
+          },
+          "passed": true,
+          "mismatches": [],
+          "wrong_writes": [],
+          "wrong_quote": false,
+          "reply_ok": null
+        }
+      ]
+    }
+  ]
+}

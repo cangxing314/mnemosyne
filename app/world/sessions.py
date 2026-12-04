@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.world.actions import ActionConflict, execute_action
+from app.world.forge import ForgePreset, seed_forge_demo
 from app.world.models import BrowserSession, ChatTurn, get_engine
 from app.world.seed import create_player_save
 
@@ -24,7 +25,7 @@ def find_save_id(session: Session, session_id: str) -> int | None:
     return browser.save_id if browser else None
 
 
-def open_save(session_id: str) -> int:
+def open_save(session_id: str, *, forge_preset: ForgePreset | None = None) -> int:
     """根据浏览器标识读取存档，或在一个事务中创建完整存档。"""
     with Session(get_engine()) as session:
         save_id = find_save_id(session, session_id)
@@ -32,6 +33,8 @@ def open_save(session_id: str) -> int:
             return save_id
         try:
             save_id = create_player_save(session, f"访客-{uuid4().hex[:8]}")
+            if forge_preset is not None:
+                seed_forge_demo(session, save_id, forge_preset)
             session.add(BrowserSession(token_hash=conversation_key(session_id), save_id=save_id))
             session.commit()
             return save_id

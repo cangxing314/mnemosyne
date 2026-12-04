@@ -11,7 +11,7 @@
 > - **每轮带 run_id 的运行记录**：节点耗时、失败阶段、排队上限都可查，失败的轮次也留底
 > - **LLM 判官经人校准**：54 条人工盲标，判官与标注完全一致
 >
-> [快速开始](#快速开始) ｜ [评测结果](#评测结果)
+> [启动并试玩](#快速开始) ｜ [两条试玩路线](#两条试玩路线) ｜ [玩法对照评测](#玩法对照评测)
 
 ![老陈铁匠铺界面](assets/screenshot.png)
 
@@ -162,30 +162,42 @@ curl -s "http://127.0.0.1:8000/harness/runs/<run_id>"    # 单轮明细
 
 ## 快速开始
 
-### 0. 前置
+在项目根目录打开 PowerShell。需要 uv、Python 3.12 或更新版本，以及一个对话模型 API Key。
 
-- Python **3.12+**
-- 两个 API key（都是国内服务，注册即用，有免费额度）
-
-### 1. 配置密钥
-
-```bash
-cp .env.example .env
+```powershell
+if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 ```
 
-打开 `.env`，填两个**必填**的 key：
+打开 `.env`，填写从 DeepSeek 开放平台获取的 `DEEPSEEK_API_KEY`。`DASHSCOPE_API_KEY` 按需填写。留空时使用文字检索，调查、工单和存档仍可试玩。
 
-| 变量 | 用途 | 去哪申请 |
+```powershell
+if (-not (Test-Path -LiteralPath .venv)) { uv venv --python 3.12 }
+$requirements = Join-Path ([System.IO.Path]::GetTempPath()) "mnemosyne-locked-requirements.txt"
+uv export --locked --no-emit-project --format requirements-txt --output-file $requirements | Out-Null
+uv pip sync --require-hashes --default-index https://pypi.org/simple $requirements
+.\.venv\Scripts\python.exe scripts/bootstrap.py --serve --port 8001
+```
+
+打开 [老陈铁匠铺](http://127.0.0.1:8001/)，点聊天区上方的 **试玩指南**。依赖按仓库锁文件中的版本与哈希从 PyPI 安装。启动命令会迁移并初始化本地 SQLite 数据库，默认使用 8000 端口，也可通过 `--port` 指定空闲端口。
+
+macOS 或 Linux 用 `cp -n .env.example .env` 创建配置，安装和启动命令如下。
+
+```bash
+test -d .venv || uv venv --python 3.12
+requirements="${TMPDIR:-/tmp}/mnemosyne-locked-requirements.txt"
+uv export --locked --no-emit-project --format requirements-txt --output-file "$requirements" >/dev/null
+uv pip sync --require-hashes --default-index https://pypi.org/simple "$requirements"
+.venv/bin/python scripts/bootstrap.py --serve --port 8001
+```
+
+### 两条试玩路线
+
+| 路线 | 在哪操作 | 能看到什么 |
 |---|---|---|
-| `DEEPSEEK_API_KEY` | **NPC 的大脑**——老陈说的话由它生成 | https://platform.deepseek.com/ |
-| `DASHSCOPE_API_KEY` | **记忆的地基**——文本向量化（`text-embedding-v3`） | https://bailian.console.aliyun.com/ |
+| **寻找阿福** | 「开始调查试玩」→「问问这副护手」。说「我在渡口装车的时候还和阿福说笑来着。那车跑王都，是孙六过后跟我讲的。」在手记点「另开对话」，再说「渡口那位原来叫阿庆。跟我说笑的是他，先前我把人搞混了。」 | 在手记核对两条线索。渡口目击被撤回，关于货车的转述仍保留。决策记录可以追溯具体撤回动作。 |
+| **修改铁匠工单** | 分别选「有余料试玩」和「预留料试玩」，说同一句话「上回的匕首先搁着。我今晚要用镰刀，二十铜以内就给我排上，别动给猎户留的铁。」 | 有余料时，确认十二铜的当日排期，再核对匕首旧单和普通铁料。只剩猎户预留料时，核对拒绝原因和仍在排期的旧单。 |
 
-两个都是必需项：
-
-- 缺大脑 → 老陈不会说话
-- 缺 embedding → 初始化失败，记忆检索无法工作
-
-> 同一个 `DASHSCOPE_API_KEY` 还兼两用：跑评测时它是 LLM Judge（`qwen-plus`）的 key，跨模型对比时它还是托管第三方模型的网关。因此两个 key 可覆盖全部功能。
+每次选路线都会打开新的试玩存档。点「试玩指南」里的「返回我的存档」可以回到原来的进度。
 
 #### 全部环境变量
 
@@ -194,7 +206,8 @@ cp .env.example .env
 | 变量 | 必填 | 默认值 | 作用 |
 |---|---|---|---|
 | `DEEPSEEK_API_KEY` | ✅ | — | NPC 大脑的 key（默认模型 `deepseek-flash`） |
-| `DASHSCOPE_API_KEY` | ✅ | — | 文本向量化；同时兼 Judge 与 sweep 网关 |
+| `DASHSCOPE_API_KEY` | 可选 | — | 启用实时语音流、向量检索、原版评测判官与 sweep 网关 |
+| `MNEMOSYNE_TTS_PROFILE` | 可选 | 龙老伯 | 指定 CosyVoice 模型、音色、语速、音调与表演指令 |
 | `MNEMOSYNE_MODEL` | 可选 | `deepseek-flash` | 换大脑模型 id（任意 OpenAI 兼容端点） |
 | `MNEMOSYNE_BASE_URL` | 可选 | `https://api.deepseek.com` | 大脑接口地址 |
 | `MNEMOSYNE_API_KEY` | 可选 | 取 `DEEPSEEK_API_KEY` | 换端点时单独指定 key |
@@ -213,39 +226,6 @@ cp .env.example .env
 | `ZHIPU_API_KEY` | 可选 | — | **仅**连通性探测脚本 `scripts/ping_models.py` / `ping_toolcall.py` 用，跑主流程不需要 |
 
 > 换别家模型当大脑 = 同时设 `MNEMOSYNE_MODEL` + `MNEMOSYNE_BASE_URL` + `MNEMOSYNE_API_KEY`，然后重启。主流程只认这三个变量，不认某家 SDK。
-
-### 2. 装依赖
-
-```bash
-python -m venv .venv
-.venv/Scripts/python.exe -m pip install -e . -i https://pypi.tuna.tsinghua.edu.cn/simple   # Windows
-.venv/bin/python       -m pip install -e . -i https://pypi.tuna.tsinghua.edu.cn/simple   # macOS / Linux
-```
-
-（已装 [uv](https://docs.astral.sh/uv/) 可运行 `uv sync --no-install-project`，再从仓库根目录启动。）
-
-### 3. 起服务（一条命令）
-
-```bash
-.venv/Scripts/python.exe scripts/bootstrap.py --serve   # Windows
-.venv/bin/python         scripts/bootstrap.py --serve   # macOS / Linux
-```
-
-这条命令会**先初始化、再起 Web 服务**，初始化三步全部幂等，重复跑无害：
-
-1. 执行数据库迁移
-2. 建立演示存档（1 个演示玩家 / 10 件物品 / 1 个任务）
-3. 把 28 条世界观设定索引进向量库
-
-> **必须先初始化**：数据库与向量库被 `.gitignore` 排除，克隆后不存在。直接 `uvicorn` 会因检索不到向量库而启动失败。
-
-### 4. 打开
-
-```
-http://127.0.0.1:8000
-```
-
-⚠️ **别用 `localhost`，用 `127.0.0.1`**。如果系统开了 HTTP 代理（Clash / 加速器类工具），`localhost` 可能不在代理绕过列表里，请求会走进代理导致「无法访问此页面」。
 
 ### 其他入口
 
@@ -472,6 +452,43 @@ Compose 用 PostgreSQL 的 pgvector 保存玩家记忆向量，由 `memory-index
 
 「查看手记」里可看线索来源和决策回执。「另开对话」从空白聊天开始，沿用这份存档的任务、物品和长期记忆。
 
+## 铁匠工单
+
+在交谈里请老陈打匕首或修镰刀，可以给出铜币预算、最晚交货日和想暂停的旧单。报价面板显示排期和耗料。只有点「确认排期」才会扣可用普通铁料、暂停指定旧单并写入新工单。报价过期或库存不足时，旧单保持原状。
+
+在「铁匠工单」里展开「试玩对照存档」，分别选择「有余料」和「只剩预留料」，说同一句话「上回的匕首先搁着。我今晚要用镰刀，二十铜以内就给我排上，别动给猎户留的铁。」有余料时可确认报价，只剩预留料时无法排期。「返回我的存档」会恢复原来的对话。
+
+## 语音交谈
+
+在 Edge 或 Chrome 打开网页，点输入框下方的「实时语音」并允许使用麦克风。声聊直接在主界面进行，输入电平和正在识别的字幕显示在输入框下方。说完停一下，系统会自动发送转写完成的文字。老陈开始播报后，开口或点「打断播报」可以停下当前播报。
+
+旁白和动作保留在对话记录，语音只读老陈说出口的话。打字和实时语音都默认播报台词。对话标题旁的「自动朗读」开关控制打字回复的播报，网页会记住你的设置。每条可播报的老陈回复下都有「重听」。主画面里的老陈根据实际音频切换 v4 嘴型。配置百炼密钥后默认使用龙老伯，也可按 `.env.example` 设置 `MNEMOSYNE_TTS_PROFILE`，将同一账号的自定义音色用于实时对话、自动朗读和重听。实时识别（ASR）用百炼 Paraformer 实时版，语音合成（TTS）用 CosyVoice。第一句台词生成后即可合成播报，播放时预合成下一段。识别和播报各自可以回退到浏览器提供的服务。语音接口不存储音频，交谈以文字写入当前存档。
+
+语音接受铜牌委托时，老陈会先提示准备交付。说「等等，先别给我」若先于交付事务提交，铜牌留在老陈手中。交付完成后，铜牌在背包里，可以明确归还。铁匠工单仍在工单面板确认。可以在主界面暂停麦克风，关闭实时语音或切到后台也会结束收音。
+
+## 玩法对照评测
+
+九个固定场景包括目击改写、亲历与转述混合、跨会话撤回、旧线索指代不清、库存差异和工单预算。每次试跑建独立的 SQLite 沙盒。关键词和模型共用实际的报价、确认和线索写入规则。两个模型组使用同一模型和提示，「当前对话」组只读取本段对话的说法，「跨会话」组还能读取同一存档的旧线索和长期事实。
+
+这次使用 `deepseek-flash`，每组九个场景、每场景两次，共 54 次试跑。
+
+| 配置 | 场景通过 | 跨会话撤回 | 错写回合 | 误报价回合 | 对话 P95 |
+|---|---:|---:|---:|---:|---:|
+| 关键词 | 10/18 | 0/2 | 0/22 | 0/22 | 11.9 毫秒 |
+| 模型 · 仅当前对话 | 14/18 | 0/2 | 0/22 | 0/22 | 14.00 秒 |
+| 模型 · 跨会话记忆 | 17/18 | 2/2 | 0/22 | 0/22 | 11.41 秒 |
+
+换一种日常说法提出改单时，跨会话记忆组成功报价并完成确认，关键词组漏掉了该请求。同组一次把玩家原话提取成了改写后的句子，原文校验拒绝了线索写入，因此该场景计为失败。P95 根据每组 18 个对话样本计算。[查看逐轮样例、前后存档和工具回执](assets/gameplay-evidence.json)。
+
+在项目目录用 PowerShell 运行。全量命令默认每组重复两次，模型组使用当前项目配置的服务。纯关键词跑法可离线检查样本和评分。
+
+~~~powershell
+.\.venv\Scripts\python.exe scripts/gameplay_eval.py --out data/reports/gameplay-eval.json
+.\.venv\Scripts\python.exe scripts/gameplay_eval.py --profiles keywords --repeat 1 --out data/reports/gameplay-keywords.json
+~~~
+
+报告记录逐轮原话、回复、工具回执和动作前后的实际存档，按场景完成、错写回合、误报价、跨会话撤回、台词要点与对话 P95 耗时分别汇总。漏做会影响完成率，误改工单、库存或线索会另外计数。模型请求报错单列。台词要点是预先指定的文本检查，角色风格另见原有 E 桶评测。
+
 ## 复现评测
 
 网页、CLI 和默认评测共用一套轮次配置。老陈先按本轮输入检索该玩家最多 5 条生效记忆，综合语义相似度、时间衰减和重要性排序。向量暂不可用时，在最近的生效记忆中按文字匹配。新评测报告记录本次实际使用的配置，每次场景运行从独立的种子世界和空白玩家索引开始。
@@ -506,8 +523,8 @@ Compose 用 PostgreSQL 的 pgvector 保存玩家记忆向量，由 `memory-index
 接口、流式时序、反思解析、运行 harness 和前端脚本都有离线用例，模型和网络全部 mock 掉：
 
 ```bash
-.venv/Scripts/python.exe -m unittest discover -s tests   # 50 个 Python 用例，约 1 秒
-node tests/test_frontend.cjs                             # 3 个前端用例（Node 20+）
+.venv/Scripts/python.exe -m unittest discover -s tests
+node --test tests/test_frontend.cjs                     # Node 20+
 ```
 
 记忆层另有 10 个断言场景（写入 / 覆盖沉底 / 版本链 / key 隔离 / 玩家隔离 / 检索过滤）：

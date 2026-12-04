@@ -121,6 +121,23 @@ class MemoryRecoveryTests(unittest.TestCase):
             self.assertEqual([memory.content_raw for memory in hits], ["玩家答应送信给孙六"])
         self.assertEqual(read()["memories"][0]["index_state"], "ready")
 
+    def test_turn_reuses_query_vector_for_player_memory_and_town_lore(self):
+        event_id = record_player_turn(self.save_id, "source", OLD, 0, None)
+        save_facts(self.save_id, event_id, [fact(OLD, OLD)])
+        embedding = [1.0, 0.0]
+        lore = {"documents": [["铁溪镇有一座老铁匠铺。"]], "metadatas": [[{"category": "town"}]]}
+        with patch.object(vectorstore, "get_embedding", return_value=embedding) as provider:
+            self.assertEqual(index_worker.drain_index_jobs(), 1)
+            provider.reset_mock()
+            with patch.object(vectorstore, "get_lore_collection") as collection:
+                collection.return_value.query.return_value = lore
+                state = graph.perceive(graph.new_turn_state(self.save_id, QUERY, 1, []))
+                collection.return_value.query.assert_called_once_with(query_embeddings=[embedding], n_results=3)
+            provider.assert_called_once_with(QUERY)
+
+        self.assertIn(OLD, state["memories_text"])
+        self.assertEqual(state["lore_text"], lore["documents"][0][0])
+
     def test_expired_lease_cannot_overwrite_a_recovered_vector(self):
         event_id = record_player_turn(self.save_id, "source", OLD, 0, None)
         save_facts(self.save_id, event_id, [fact(OLD, OLD)])

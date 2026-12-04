@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -19,6 +19,7 @@ with patch("dotenv.load_dotenv", return_value=False), patch.dict(os.environ, {
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
+from app import voice
 from app.agent.harness import RunRegistry, TurnGate
 from app.world.models import Base, use_world_engine
 from app.world.sessions import open_save
@@ -213,7 +214,66 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("老陈：上一句回应", invoke.call_args.args[0]["history"])
 
 
+class SpeechProfileTests(unittest.IsolatedAsyncioTestCase):
+    async def test_custom_speech_profile_is_forwarded_without_exposing_it_to_browser(self):
+        profile = {"model": "cosyvoice-v3.5-plus", "voice": "fixture-voice", "pitch": 0.94,
+                   "rate": 1, "volume": 50, "instruction": "用普通话平声说。", "bass_db": 0}
+        captured = []
+
+        class Provider:
+            async def send(self, _command):
+                pass
+
+            async def __aiter__(self):
+                yield b"pcm"
+                yield '{"header":{"event":"task-finished"}}'
+
+        @asynccontextmanager
+        async def task(_key, config):
+            captured.append(config)
+            yield Provider(), "test-task"
+
+        with (patch.dict(os.environ, {"MNEMOSYNE_TTS_PROFILE": json.dumps(profile), "DASHSCOPE_API_KEY": "test"}),
+              patch.object(voice, "task_for", task)):
+            self.assertEqual(voice.config(), {"streaming": True, "playback_rate": 24000, "playback_bass_db": 0})
+            self.assertEqual([frame async for frame in voice.audio_frames("test", "炉子热着。")], [b"pcm"])
+        self.assertEqual(captured[0]["model"], profile["model"])
+        self.assertEqual(captured[0]["parameters"], {
+            "text_type": "PlainText", "voice": profile["voice"], "format": "pcm", "sample_rate": 24000,
+            "pitch": profile["pitch"], "rate": profile["rate"], "volume": profile["volume"],
+            "instruction": profile["instruction"],
+        })
+
+    def test_unconfigured_or_invalid_speech_profile_uses_builtin_voice(self):
+        with patch.dict(os.environ, {"MNEMOSYNE_TTS_PROFILE": ""}):
+            self.assertEqual(voice.speech_profile().voice, "longlaobo")
+        with (patch.dict(os.environ, {"MNEMOSYNE_TTS_PROFILE": '{"pitch": 4}'}),
+              self.assertLogs(voice.logger, level="WARNING")):
+            self.assertEqual(voice.speech_profile().bass_db, 2)
+
+
 class RespondEventsTests(unittest.TestCase):
+    def test_voice_turn_reuses_decide_dialogue_only_when_no_tools_are_needed(self):
+        events = []
+        line = "“我是陈铁山，镇上的铁匠。”"
+        state = {"user_message": "你是谁？", "voice_input": True, "turn": 0}
+        choice = SimpleNamespace(finish_reason="stop", message=SimpleNamespace(tool_calls=[], content=line))
+        result = SimpleNamespace(choices=[choice], usage=None)
+        with patch.object(graph, "_turn_tools", return_value=[]), \
+                patch.object(graph, "build_context", return_value=""), \
+                patch.object(graph.client.chat.completions, "create", return_value=result), \
+                patch.object(graph, "get_stream_writer", return_value=events.append), \
+                patch.object(graph, "ChatOpenAI") as model:
+            decision = graph.decide(state)
+            self.assertEqual(graph.respond({**state, **decision})["npc_reply"], line)
+            self.assertEqual(events, [{"reply_done": line}])
+            model.assert_not_called()
+
+            model.return_value.stream.return_value = [SimpleNamespace(content="“我还没把铜牌交出去。”")]
+            with patch.object(graph, "grounded_reply", return_value=None):
+                graph.respond({**state, **decision, "user_message": "铜牌怎么样了？"})
+            model.assert_called_once()
+
     def test_respond_emits_completed_reply_with_usage(self):
         events = []
         chunks = [SimpleNamespace(content="听见了。", usage_metadata={"total_tokens": 2})]

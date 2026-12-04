@@ -21,6 +21,7 @@ dependencies = [
     "chromadb>=1.5.9",
     "langchain-core>=1.6.2",
     "langchain-openai>=1.6.1",
+    "websockets>=15.0",
 ]
 
 [[tool.uv.index]]

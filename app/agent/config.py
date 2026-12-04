@@ -11,5 +11,6 @@ def turn_config(overrides: dict | None = None) -> dict:
         "importance": True,
         "reflection": True,
         "investigation": "semantic",
+        "cross_session_memory": True,
         **(overrides or {}),
     }

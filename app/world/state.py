@@ -11,14 +11,17 @@ from collections.abc import Callable
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.memory.models import MemoryEvent
 from app.world.actions import execute_action
 from app.world.commission import PENDANT
+from app.world.forge import forge_view
 from app.world.investigation import clue_view, clues_for
-from app.world.models import InventoryItem, Player, Quest, Relationship, Save, get_engine
+from app.world.models import ChatTurn, InventoryItem, Player, Quest, Relationship, Save, get_engine
 from app.world.seed import create_player_save
 
 
-def get_world_state(player_id: int) -> dict:
+def get_world_state(player_id: int, *, evidence_conversation: str | None = None,
+                    current_event_id: int | None = None) -> dict:
     """组装某个玩家的世界状态快照。
 
     态度用 scalar_one_or_none（player_id unique，最多一行，可能还没有）；
@@ -35,7 +38,16 @@ def get_world_state(player_id: int) -> dict:
 
         quest = session.execute(select(Quest).where(Quest.save_id == player_id))
         que = quest.scalars().all()
-        evidence = [clue_view(clue) for clue in clues_for(session, player_id)]
+        clues = clues_for(session, player_id)
+        if evidence_conversation is not None:
+            visible = set(session.scalars(select(MemoryEvent.id).join(
+                ChatTurn, (ChatTurn.save_id == MemoryEvent.save_id) & (ChatTurn.request_id == MemoryEvent.request_key),
+            ).where(MemoryEvent.save_id == player_id, MemoryEvent.kind == "player_turn",
+                    ChatTurn.conversation_key == evidence_conversation)))
+            visible.add(current_event_id)
+            clues = [clue for clue in clues if clue.kind == "letter" or clue.source_event_id in visible]
+        evidence = [clue_view(clue) for clue in clues]
+        forge = forge_view(session, player_id)
 
     snapshot = {
         "player_id": player_id,
@@ -51,6 +63,7 @@ def get_world_state(player_id: int) -> dict:
             for i in inv
         ],
         "evidence": evidence,
+        "forge": forge,
         "quests": [
             {
                 "quest_key": q.quest_key,
@@ -58,7 +71,7 @@ def get_world_state(player_id: int) -> dict:
                 "stage": q.stage,
                 "commission_status": q.commission_status,
                 "letter_status": q.letter_status,
-                "clues": q.clues,
+                "clues": q.clues if evidence_conversation is None else [],
             }
             for q in que
         ],

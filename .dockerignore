@@ -18,9 +18,10 @@ data/
 # 本地工作文档、评测跑批产物（容器里不需要）
 docs/
 
-# 评测/调试脚本不进镜像：镜像只需要 bootstrap.py 一个入口
+# 镜像只需要启动和记忆索引两个入口。
 scripts/*
 !scripts/bootstrap.py
+!scripts/memory_index_worker.py
 
 # 开发环境杂物
 __pycache__/
