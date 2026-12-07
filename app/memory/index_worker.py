@@ -48,7 +48,7 @@ def _claim() -> Job | None:
             if row is None:
                 return None
             memory = session.get(Memory, row.memory_id)
-            if memory is None or not memory.is_active:
+            if memory is None or not memory.is_active or memory.kind == "summary":
                 row.state = "obsolete"
                 row.lease_token = None
                 continue
@@ -119,7 +119,7 @@ def repair_index(*, retry_failed: bool = False) -> int:
             _begin_write(session)
         rows = session.execute(
             select(Memory.id, MemoryIndex).outerjoin(MemoryIndex, MemoryIndex.memory_id == Memory.id)
-            .where(Memory.is_active.is_(True), (
+            .where(Memory.is_active.is_(True), Memory.kind != "summary", (
                 (MemoryIndex.memory_id.is_(None)) | (MemoryIndex.state == "failed")
             ))
         ).all()

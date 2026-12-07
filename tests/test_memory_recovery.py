@@ -20,10 +20,11 @@ with patch("dotenv.load_dotenv", return_value=False), patch.dict(os.environ, {
     from app.agent import graph
 
 from app.agent.harness import RunRegistry, TurnGate
-from app.memory import index_worker, vectorstore
+from app.memory import index_worker, reflection_retry, vectorstore
 from app.memory.models import Memory, MemoryEvent, MemoryIndex
 from app.memory.sources import record_player_turn
-from app.memory.store import save_facts
+from app.memory.store import find_active, save_facts
+from app.memory.summary import save_summary, summary_candidates, summary_text
 from app.world.migrations import upgrade_database
 from app.world.models import use_world_engine
 from app.world.sessions import open_save
@@ -137,6 +138,45 @@ class MemoryRecoveryTests(unittest.TestCase):
 
         self.assertIn(OLD, state["memories_text"])
         self.assertEqual(state["lore_text"], lore["documents"][0][0])
+
+    def test_late_reflection_retry_cannot_restore_a_superseded_promise(self):
+        original = record_player_turn(self.save_id, "old-reflection", OLD, 0, None)
+        with patch.object(reflection_retry, "now_utc", return_value=index_worker.now_utc() - timedelta(seconds=5)):
+            self.assertEqual(reflection_retry.defer_reflection(self.save_id, original, "p", True, "timeout"), "pending_retry")
+            self.assertEqual(reflection_retry.defer_reflection(self.save_id, original, "p", True, "timeout"), "pending_retry")
+        corrected = record_player_turn(self.save_id, "fresh-reflection", NEW, 1, None)
+        save_facts(self.save_id, corrected, [fact(NEW, NEW)])
+        with patch.object(graph, "extract_reflection", return_value=[fact(OLD, OLD)]) as provider:
+            self.assertEqual(reflection_retry.drain_reflection_retries(), 1)
+            self.assertEqual(reflection_retry.drain_reflection_retries(), 0)
+            provider.assert_called_once()
+        with Session(self.engine) as session:
+            self.assertEqual(find_active(session, user_id=str(self.save_id), key="promise").source_event_id, corrected)
+
+    def test_summary_retains_unaffected_sources_and_excludes_replaced_or_foreign_sources(self):
+        original = record_player_turn(self.save_id, "old", OLD, 0, None)
+        save_facts(self.save_id, original, [fact(OLD, OLD)])
+        episode = "我暴雪天给你送过青炭"
+        episode_id = record_player_turn(self.save_id, "episode", episode, 4, None)
+        foreign_id = record_player_turn(open_save("other-save"), "foreign", "另一个人的原话", 0, None)
+        save_summary(self.save_id, episode_id, [
+            {"event_id": original, "quote": OLD}, {"event_id": episode_id, "quote": episode},
+            {"event_id": foreign_id, "quote": "另一个人的原话"}, {"event_id": episode_id, "quote": "编造的原话"},
+        ])
+        corrected = record_player_turn(self.save_id, "new", NEW, 5, None)
+        save_facts(self.save_id, corrected, [fact(NEW, NEW)])
+        with Session(self.engine) as session:
+            summary = find_active(session, user_id=str(self.save_id), key="summary")
+            self.assertEqual(summary_text(session, self.save_id, summary), episode)
+            self.assertEqual(summary.source_turn, 4)
+        self.assertEqual(summary_candidates(self.save_id, corrected), [
+            {"event_id": episode_id, "quote": episode}, {"event_id": corrected, "quote": NEW},
+        ])
+        save_summary(self.save_id, corrected, [])
+        with Session(self.engine) as session:
+            updated = find_active(session, user_id=str(self.save_id), key="summary")
+            self.assertEqual(summary_text(session, self.save_id, updated), episode)
+            self.assertEqual(updated.source_turn, 5)
 
     def test_expired_lease_cannot_overwrite_a_recovered_vector(self):
         event_id = record_player_turn(self.save_id, "source", OLD, 0, None)

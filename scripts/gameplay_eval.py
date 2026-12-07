@@ -27,8 +27,10 @@ from app.world.models import get_engine
 from app.world.sessions import conversation_key, get_turn_context, open_followup, open_save, save_reply
 from app.world.state import get_world_state
 from scripts.eval_runner import evaluation_sandbox, percentile
+from scripts.report_metadata import code_revision
 
 PROFILES = ("keywords", "model_current", "model_memory")
+SCENARIO_VERSION = 1
 SCORING_VERSION = 2
 
 
@@ -355,7 +357,7 @@ def main() -> int:
     parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
     parser.add_argument("--cases", nargs="+", choices=[case.id for case in CASES], default=[case.id for case in CASES])
     parser.add_argument("--repeat", type=int, default=2)
-    parser.add_argument("--out", type=Path, default=Path("data/reports/gameplay-eval.json"))
+    parser.add_argument("--out", type=Path, default=Path(f"data/reports/gameplay-v{SCENARIO_VERSION}/latest.json"))
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -389,8 +391,13 @@ def main() -> int:
     summary = summarize(records, profiles)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     report = {
-        "suite": "gameplay-v1", "scoring_version": SCORING_VERSION, "created_at": datetime.now(timezone.utc).isoformat(),
-        "model": model, "repeat": args.repeat, "profiles": profiles, "cases": args.cases,
+        "suite": f"gameplay-v{SCENARIO_VERSION}", "scenario_version": SCENARIO_VERSION,
+        "scoring_version": SCORING_VERSION, "created_at": datetime.now(timezone.utc).isoformat(),
+        "code": code_revision(),
+        "model": model, "repeat": args.repeat, "profiles": profiles, "cases": list(dict.fromkeys(args.cases)),
+        "planned_runs": sum(stats["planned_runs"] for stats in summary.values()),
+        "completed_runs": sum(stats["completed_runs"] for stats in summary.values()),
+        "infra_errors": sum(stats["infra_errors"] for stats in summary.values()),
         "controls": [
             "独立 SQLite 存档，真实业务工具和持久状态。冻结初始线索、库存和订单。",
             "模型组共用提示和模型，关闭世界观向量检索，长期记忆采用本地直读。",

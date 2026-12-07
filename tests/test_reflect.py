@@ -62,6 +62,22 @@ class ReflectTests(unittest.TestCase):
         }
         self.fact = {"key": "name", "kind": "semantic", "content_raw": "玩家叫阿明", "source_quote": "我叫阿明"}
 
+    def test_reflection_normalizes_promise_keys(self):
+        facts = graph._parse_reflection_facts(json.dumps([
+            {"key": "promise_ore", "kind": "semantic", "content_raw": "玩家答应带矿石",
+             "source_quote": "我答应给你带矿石"},
+            {"key": "promise_letter", "kind": "commitment", "content_raw": "玩家答应送信",
+             "source_quote": "我答应送信"},
+        ], ensure_ascii=False), "我答应给你带矿石，我答应送信")
+        self.assertEqual([fact["key"] for fact in facts], ["promise"])
+
+    def test_forge_pause_is_not_a_promise(self):
+        facts = graph._parse_reflection_facts(json.dumps([
+            {"key": "promise", "kind": "commitment", "content_raw": "玩家把匕首暂停",
+             "source_quote": "旧匕首先暂停"},
+        ], ensure_ascii=False), "旧匕首先暂停")
+        self.assertEqual(facts, [])
+
     def assert_turn(self, facts, tokens=37):
         with Session(self.engine) as session:
             trust = session.scalar(select(Relationship.trust))
@@ -191,19 +207,21 @@ class ReflectTests(unittest.TestCase):
     def test_summary_success_saves_text_and_counts_usage(self):
         self.state["round_no"] = 4
         self.client.chat.completions.create.side_effect = [
-            response("[]"), response("摘要：玩家愿意帮忙拉风箱")]
+            response("[]"), response(json.dumps([{"event_id": 1, "quote": "我来帮忙"}]))]
         with patch.object(graph.time, "perf_counter", side_effect=[1.0, 1.25, 2.0, 2.5]):
             result = graph.reflect(self.state)
         with Session(self.engine) as session:
             summary = session.scalars(select(Memory)).one()
             self.assertEqual(summary.kind, "summary")
             self.assertEqual(summary.key, "summary")
-            self.assertEqual(summary.content_raw, "玩家愿意帮忙拉风箱")
+            self.assertEqual(summary.content_raw, "我来帮忙")
+            self.assertEqual(summary.summary_sources, [{"event_id": 1, "quote": "我来帮忙"}])
+            self.assertIsNone(session.get(MemoryIndex, summary.id))
             row = session.scalars(select(TurnLog)).one()
             self.assertEqual(row.tokens, 44)
             self.assertEqual(row.latency_ms, 770)
             self.assertEqual(session.scalar(select(Relationship.trust)), 1)
-        self.assertEqual(result, {"llm_ms": 770, "llm_tokens": 44})
+        self.assertEqual(result, {"llm_ms": 770, "llm_tokens": 44, "memory_status": "no_facts"})
 
     def test_disabled_reflection_still_updates_trust_and_logs(self):
         self.state.update(ablation={"reflection": False}, round_no=4)

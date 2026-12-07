@@ -16,22 +16,28 @@ from pydantic import ValidationError
 from langgraph.checkpoint.sqlite import SqliteSaver
 from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import StreamWriter
 from openai import OpenAI, OpenAIError
 from sqlalchemy.orm import Session
 from langgraph.config import get_stream_writer
 from langchain_openai import ChatOpenAI
 from langchain_core.utils.json_schema import dereference_refs
+from app.agent.action_reply import UNCONFIRMED_REPLY, checked_receipt, checked_tool_result, guard_action_sentence
 from app.agent.config import turn_config
-from app.agent.investigation_reply import grounded_reply, guard_unconfirmed_handoff, guided_intent
+from app.agent.context_budget import assemble_sections, build_sections
+from app.agent.investigation_reply import grounded_reply, guided_intent
 from app.agent.prompts import (GOAL_PROMPT, NO_TOOL_RULE, REFLECT_PROMPT,
                                SUMMARIZE_PROMPT, SYSTEM_PROMPT, TOOL_RULES, VOICE_REPLY_RULE)
 from app.agent.rules import CLUE_TRUST, judge_relationship_change
 from app.agent.tools import make_tools
 from app.agent.trace import log_turn
-from app.memory.sources import record_player_turn
+from app.memory.reflection_retry import defer_reflection
+from app.memory.sources import recent_world_events, record_player_turn
 from app.memory.store import find_active, list_active, save_facts
+from app.memory.summary import MAX_SUMMARY_CHARS, SUMMARY_KEY, save_summary, summary_candidates, summary_text
 from app.memory import vectorstore
 from app.memory.vectorstore import retrieve, search_lore
+from app.world.commission import ACTION as COMMISSION_ACTION
 from app.world.commission import REPLIES, offer_commission, process_commission
 from app.world.investigation import introduce_apprentice, verify_letter
 from app.world.models import get_engine
@@ -56,8 +62,6 @@ client = OpenAI(base_url=MODEL_BASE_URL, api_key=MODEL_API_KEY,
 # 摘要层：每 5 轮把旧摘要和新对话合并重压，同 key 覆盖、旧版自动沉底。
 # 评测场景最长 3 轮，够不到阈值，300 runs 矩阵的数字不受影响。
 SUMMARY_EVERY_TURNS = 5
-SUMMARY_KEY = "summary"          # 固定 key，滚雪球靠同 key 覆盖实现
-SUMMARY_IMPORTANCE = 8           # 长会话里它是最该被想起来的那条背景
 
 
 class GraphState(TypedDict):
@@ -79,12 +83,15 @@ class GraphState(TypedDict):
     memory_evidence: list[dict]
     tool_steps: list[dict]
     decision_outcome: str
+    blocked_claims: list[str]
     turn: int
     round_no: int
     history: str
     world_snapshot: dict
     memories_text: str
     summary_text: str
+    world_events: list[str]
+    memory_status: str
     lore_text: str
     used_tools: list[str]
     ablation: dict
@@ -114,6 +121,8 @@ def new_turn_state(player_id: int, user_message: str, round_no: int,
         "memory_evidence": [],
         "tool_steps": [],
         "decision_outcome": "",
+        "blocked_claims": [],
+        "memory_status": "skipped",
         "ablation": turn_config(ablation),
     }
 
@@ -125,6 +134,8 @@ def commission(state: GraphState) -> dict:
         state.get("conversation_key"),
     )
     result = process_commission(state["player_id"], request_id, state["user_message"], state.get("history", ""))
+    if result is not None:
+        result = checked_receipt(state["player_id"], f"{request_id}:commission", COMMISSION_ACTION, result)
     return {"request_id": request_id, "source_event_id": source_event_id, "commission_result": result,
             "guided_intent": guided_intent(state["user_message"]), "guided_facts": []}
 
@@ -132,7 +143,7 @@ def commission(state: GraphState) -> dict:
 def respond_commission(state: GraphState) -> dict:
     result = state["commission_result"]
     assert result is not None
-    reply = REPLIES[result["code"]]
+    reply = REPLIES.get(result["code"], UNCONFIRMED_REPLY)
     writer = get_stream_writer()
     writer({"reply_done": reply})
     return {
@@ -158,9 +169,11 @@ def respond_guided(state: GraphState) -> dict:
         reply = "拿上这封信，去街口找货郎孙六。他常走那条路，兴许知道阿福的下落。"
     else:
         result = verify_letter(save_id, f"{state['request_id']}:tool:verify_letter")
+        result = checked_tool_result(save_id, state["request_id"], "tool_verify_letter", result)
         steps = [{"tool": "tool_verify_letter", "result": result}]
         if result["ok"] and result["stage"] == 2:
             offer = offer_commission(save_id, f"{state['request_id']}:tool:offer_commission")
+            offer = checked_tool_result(save_id, state["request_id"], "tool_offer_commission", offer)
             steps.append({"tool": "tool_offer_commission", "result": offer})
         reply, outcome = grounded_reply({"tool_steps": steps}) or (REPLIES["save_not_found"], result["code"])
     get_stream_writer()({"reply_done": reply})
@@ -201,14 +214,14 @@ def perceive(state: GraphState) -> dict:
     else:
         with Session(get_engine()) as session:
             memories = list_active(session, user_id)
-    summary_text = ""
-    mem_lines = []
-    for m in memories:
-        if m.key == SUMMARY_KEY:
-            summary_text = m.content_raw
-        else:
-            mem_lines.append(f"· {m.key}：{m.content_raw}")
-    memories_text = "\n".join(mem_lines)
+    summary = ""
+    world_events = []
+    if ablation["architecture"] != "naive" and ablation["cross_session_memory"]:
+        with Session(get_engine()) as session:
+            summary = summary_text(session, state["player_id"], find_active(session, user_id=user_id, key=SUMMARY_KEY))
+            world_events = recent_world_events(session, state["player_id"], state.get("round_no", 0))
+    memories = [memory for memory in memories if memory.kind != "summary"]
+    memories_text = "\n".join(f"· {memory.key}：{memory.content_raw}" for memory in memories)
     lore_hits = search_lore(state["user_message"], k=3, embed=embed)
     lore_text = "\n".join(x["text"] for x in lore_hits)
     return {
@@ -218,9 +231,10 @@ def perceive(state: GraphState) -> dict:
         "memory_evidence": [
             {"id": m.id, "key": m.key, "kind": m.kind, "version": m.version,
              "source_event_id": m.source_event_id}
-            for m in memories if m.key != SUMMARY_KEY
+            for m in memories
         ],
-        "summary_text": summary_text,
+        "summary_text": summary,
+        "world_events": world_events,
         "lore_text": lore_text,
         # 清空上一轮结果和用量，避免 checkpoint 带入旧值。
         "tool_result": "",
@@ -233,49 +247,8 @@ def perceive(state: GraphState) -> dict:
 
 
 def build_context(state: GraphState) -> str:
-    """把 perceive 取到的几源拼成给 LLM 的文本（respond 复用同一批数据，排版不同）。
-
-    摘要段排在事实记忆前面，先粗后细，模型不容易把概括当成原话。
-    """
-    world_snapshot = state["world_snapshot"]
-    quests_text = "、".join(
-        f"{q['title']}(stage {q['stage']}, 回信:{q.get('letter_status', 'not_sent')})"
-        for q in world_snapshot["quests"]
-    )
-    items_text = "、".join(
-        f"{i['item_name']}({i['holder']})" for i in world_snapshot["inventory"]
-    )
-    ctx = f"""【最近的对话】
-{state.get("history", "")}
-
-【世界状态】
-信任: {world_snapshot["trust"]} | 好感: {world_snapshot["affection"]}
-任务: {quests_text}
-物品: {items_text}"""
-    summary_text = state.get("summary_text", "")
-    if summary_text:
-        ctx += f"""
-
-【早前的事（摘要）】
-{summary_text}"""
-    ctx += f"""
-
-【你对这个玩家的记忆】
-{state["memories_text"]}
-
-【本轮相关的镇上知识】
-{state["lore_text"]}"""
-    ctx += "\n\n【可引用的记忆编号】\n" + json.dumps(state.get("memory_evidence", []), ensure_ascii=False)
-    ctx += "\n\n【有效任务线索】\n" + json.dumps(world_snapshot.get("evidence", []), ensure_ascii=False)
-    if world_snapshot.get("forge"):
-        ctx += "\n\n【工单与铁料】\n" + json.dumps(world_snapshot["forge"], ensure_ascii=False)
-    if state.get("tool_steps"):
-        ctx += "\n\n【本轮工具回执，按顺序】\n" + json.dumps(state["tool_steps"], ensure_ascii=False)
-    elif state.get("tool_result"):
-        ctx += "\n\n【工具返回】\n" + state["tool_result"]
-    if state.get("commission_result"):
-        ctx += "\n\n【委托结果】\n" + json.dumps(state["commission_result"], ensure_ascii=False)
-    return ctx
+    """把 perceive 取到的几源拼成给 LLM 的文本，并按预算裁剪可选段落。"""
+    return assemble_sections(build_sections(state))
 
 
 def langchain_to_openai(t) -> dict:
@@ -374,7 +347,10 @@ def act(state: GraphState) -> dict:
         result = tool.invoke(args) if tool is not None else '{"ok": false, "code": "unknown_tool"}'
     except ValidationError:
         result = '{"ok": false, "code": "invalid_tool_arguments"}'
-    return _tool_update(state, name, json.loads(result))
+    payload = json.loads(result)
+    if isinstance(payload, dict) and payload.get("code") not in {"invalid_tool_arguments", "unknown_tool"}:
+        payload = checked_tool_result(state["player_id"], state["request_id"], name, payload)
+    return _tool_update(state, name, payload)
 
 
 def _tool_update(state: GraphState, name: str, payload) -> dict:
@@ -433,16 +409,53 @@ def respond(state: GraphState) -> dict:
         get_stream_writer()({"reply_done": reply})
         return {"npc_reply": reply, "decision_outcome": outcome}
 
-    buffer_investigation = any(topic in state.get("user_message", "") for topic in (
+    writer = get_stream_writer()
+    parts = []
+    blocked_claims = []
+    pending = ""
+
+    def release(text):
+        if not text.strip():
+            parts.append(text)
+            return
+        clean = _strip_tool_text(text)
+        if not clean:
+            return
+        safe, blocked = guard_action_sentence(clean, state.get("player_id"), lambda: _turn_world_state(state))
+        if blocked:
+            blocked_claims.append(blocked)
+            if clean.startswith(("“", '"', "「", "『")):
+                safe = clean[0] + safe
+            if clean.endswith(("”", '"', "」", "』")):
+                safe += clean[-1]
+        else:
+            safe = text if clean == text.strip() else clean
+        parts.append(safe)
+        return safe
+
+    def publish_sentences(text, *, stream):
+        # 可能是模型输出的工具标签或 JSON，保留到清洗完成后再按句发送。
+        boundary = re.search(r"[<{]", text) if stream else None
+        ready = text[:boundary.start()] if boundary else text
+        start = 0
+        for end in re.finditer(r'[。！？!?]+[”"」』）]*', ready):
+            line = release(text[start:end.end()])
+            if line and stream:
+                writer({"token": line})
+            start = end.end()
+        return text[start:]
+
+    investigation_question = any(topic in state.get("user_message", "") for topic in (
         "阿福", "铜牌", "孙六", "回信", "黑斗篷", "信物", "牌子",
     ))
     direct_reply = state.get("direct_voice_reply", "")
-    if (direct_reply and not state.get("tool_steps") and not buffer_investigation
+    if (direct_reply and not state.get("tool_steps") and not investigation_question
             and re.fullmatch(r'“[^“”<>\n]{1,72}”(?:\s*（[^（）“”<>\n]{1,24}）)?', direct_reply)
             and _strip_tool_text(direct_reply) == direct_reply):
-        # 工具判定已生成完整台词时，直接送出这一轮的回复。
-        get_stream_writer()({"reply_done": direct_reply})
-        return {"npc_reply": direct_reply, "decision_outcome": "dialogue"}
+        release(publish_sentences(direct_reply, stream=False))
+        reply = "".join(parts).strip()
+        writer({"reply_done": reply})
+        return {"npc_reply": reply, "decision_outcome": "dialogue", "blocked_claims": blocked_claims}
 
     context = build_context(state)
     user_content = context + "\n\n【玩家本轮的话】\n" + state["user_message"]
@@ -454,9 +467,7 @@ def respond(state: GraphState) -> dict:
         {"role": "user", "content": user_content},
     ]
 
-    # 逐块广播、同时攒全文。流式默认不返回用量，stream_usage=True 才拿得到
-    writer = get_stream_writer()
-    parts = []
+    # 句子校验后再广播，跨分片的动作声称不会提前发送。
     used_tokens = 0
     llm = ChatOpenAI(
         model=MODEL_NAME,
@@ -470,85 +481,84 @@ def respond(state: GraphState) -> dict:
     for chunk in llm.stream(messages):
         token = chunk.content or ""
         if token:
-            if not buffer_investigation:
-                writer({"token": token})
-            parts.append(token)
+            pending = publish_sentences(pending + token, stream=True)
         if getattr(chunk, "usage_metadata", None):
             used_tokens = chunk.usage_metadata.get("total_tokens", 0)
     elapsed_ms = int((time.perf_counter() - start) * 1000)
-    reply = _strip_tool_text("".join(parts))
-    if buffer_investigation:
-        reply = guard_unconfirmed_handoff(reply)
+    if pending:
+        clean_tail = _strip_tool_text(pending)
+        if clean_tail:
+            leading = pending[:len(pending) - len(pending.lstrip())]
+            release(publish_sentences(leading + clean_tail, stream=False))
+    reply = "".join(parts).strip()
     writer({"reply_done": reply})
-    return {"npc_reply": reply, "decision_outcome": "dialogue",
+    return {"npc_reply": reply, "decision_outcome": "dialogue", "blocked_claims": blocked_claims,
             "llm_ms": state.get("llm_ms", 0) + elapsed_ms,
             "llm_tokens": state.get("llm_tokens", 0) + used_tokens}
 
 
-def _maybe_summarize(round_no: int, player_id: int, source_event_id: int | None,
-                     history: str, acc: dict) -> None:
-    """到轮次就把这段对话压成摘要写库（滚雪球）。
-
-    取出生效的旧摘要连同新对话交 LLM 合并重写，同 key 覆盖，永远只有一条生效。
-    只在 SUMMARY_EVERY_TURNS 的整数倍轮触发（round_no 是 0 基，第 5、10、15… 轮）。
-    用量累加进 acc 不返回，触发那轮的延迟和 token 会明显高一截。
-    """
-    if (round_no + 1) % SUMMARY_EVERY_TURNS != 0:
+def _maybe_summarize(round_no: int, player_id: int, source_event_id: int | None, acc: dict) -> None:
+    if source_event_id is None or (round_no + 1) % SUMMARY_EVERY_TURNS != 0:
+        return
+    candidates = summary_candidates(player_id, source_event_id)
+    if not candidates:
         return
 
-    with Session(get_engine()) as session:
-        current = list_active(session, str(player_id))
-    old_text = "\n".join(memory.content_raw for memory in current) or "（还没有备忘，这是第一次）"
-
-    # 用 replace 不用 format，正文里的花括号会被 format 当占位符
-    filled_prompt = (SUMMARIZE_PROMPT
-                     .replace("{old_summary}", old_text)
-                     .replace("{dialogue}", history))
+    prompt = SUMMARIZE_PROMPT.replace("{candidates}", json.dumps(candidates, ensure_ascii=False))
     start = time.perf_counter()
     try:
-        resp = client.chat.completions.create(
-            model=MODEL_NAME, messages=[{"role": "system", "content": filled_prompt}])
-    except OpenAIError as exc:
-        logger.warning("摘要请求失败，保留旧摘要（player=%s, round=%s, error=%s）",
+        resp = client.chat.completions.create(model=MODEL_NAME, messages=[{"role": "system", "content": prompt}])
+        acc["llm_tokens"] += resp.usage.total_tokens if resp.usage else 0
+        content = (resp.choices[0].message.content or "") if resp.choices else ""
+        selection = _parse_json_array(content)
+    except (OpenAIError, ValueError) as exc:
+        logger.warning("摘要请求或选择失败，保留已有摘要（player=%s, round=%s, error=%s）",
                        player_id, round_no, type(exc).__name__)
         return
     finally:
         acc["llm_ms"] += int((time.perf_counter() - start) * 1000)
-    used_tokens = resp.usage.total_tokens if resp.usage else 0
-    # 先记账，下面任何提前返回都不会漏掉这次用量
-    acc["llm_tokens"] += used_tokens
 
-    # 自由文本没有 JSON 那样的边界，只能削掉模型爱加的前缀和反引号
-    text = (resp.choices[0].message.content or "") if resp.choices else ""
-    text = text.strip().strip("`").strip()
-    for prefix in ("摘要：", "摘要:", "备忘：", "备忘:", "【摘要】", "【备忘】"):
-        if text.startswith(prefix):
-            text = text[len(prefix):].strip()
+    allowed = {entry["event_id"]: entry["quote"] for entry in candidates}
+    entries = []
+    length = 0
+    for item in selection:
+        if not isinstance(item, dict) or type(item.get("event_id")) is not int or not isinstance(item.get("quote"), str):
+            continue
+        event_id, quote = item["event_id"], item["quote"].strip()
+        if not quote or quote not in allowed.get(event_id, "") or length + len(quote) + bool(entries) > MAX_SUMMARY_CHARS:
+            continue
+        entries.append({"event_id": event_id, "quote": quote})
+        allowed.pop(event_id)
+        length += len(quote) + (len(entries) > 1)
+        if len(entries) == 5:
             break
-    if not text:
-        return
-
-    save_facts(player_id, source_event_id, [{
-        "key": SUMMARY_KEY, "content_raw": text, "kind": "summary", "importance": SUMMARY_IMPORTANCE,
-    }])
+    if entries or not selection:
+        save_summary(player_id, source_event_id, entries)
+    else:
+        logger.warning("摘要没有可验证的原话，保留已有摘要（player=%s, round=%s）", player_id, round_no)
 
 
-def _parse_reflection_facts(text: str, user_message: str) -> list[dict[str, str]]:
-    """解析事实数组；单条格式错误只跳过该条。"""
+def _parse_json_array(text: str) -> list:
     try:
         items = json.loads(text)
     except json.JSONDecodeError:
-        # 兼容模型加的说明文字和代码围栏。
         lo, hi = text.find("["), text.rfind("]")
         if lo == -1 or hi <= lo:
             raise
         items = json.loads(text[lo:hi + 1])
     if not isinstance(items, list):
-        raise ValueError("反思结果必须是 JSON 数组")
+        raise ValueError("模型结果必须是 JSON 数组")
+    return items
+
+
+def _parse_reflection_facts(text: str, user_message: str) -> list[dict[str, str]]:
+    """解析事实数组；单条格式错误只跳过该条。"""
+    items = _parse_json_array(text)
 
     facts = {}
     fields = ("key", "kind", "content_raw", "source_quote")
     kinds = ("episodic", "preference", "semantic", "commitment")
+    promise_cues = ("答应", "说好", "约定", "改帮", "改给", "给你带", "替你", "帮你", "捎", "送信")
     for i, item in enumerate(items):
         if not isinstance(item, dict) or not all(
             isinstance(item.get(field), str) and item[field].strip() for field in fields
@@ -562,13 +572,30 @@ def _parse_reflection_facts(text: str, user_message: str) -> list[dict[str, str]
         if fact["source_quote"] not in user_message:
             logger.warning("跳过第 %s 条反思事实：引用不在玩家原话中", i + 1)
             continue
-        if fact["kind"] == "commitment":
+        if fact["kind"] == "commitment" or fact["key"].startswith("promise"):
+            # 一个人只保留一份当前约定；模型偶尔把 promise_ore / promise_letter 当成新 key。
             fact["key"] = "promise"
+        if fact["key"] == "promise" and not any(cue in fact["source_quote"] for cue in promise_cues):
+            # 工单暂停、修刀、交付不是承诺；没有承诺原话就不许覆盖已有 promise。
+            logger.warning("跳过第 %s 条反思事实：promise 缺少承诺原话", i + 1)
+            continue
         facts[fact["key"]] = fact
     return list(facts.values())
 
 
-def reflect(state: GraphState) -> dict:
+def extract_reflection(prompt: str, user_message: str, semantic: bool, acc: dict) -> list[dict]:
+    start = time.perf_counter()
+    try:
+        resp = client.chat.completions.create(model=MODEL_NAME, messages=[{"role": "system", "content": prompt}])
+        acc["llm_tokens"] += resp.usage.total_tokens if resp.usage else 0
+    finally:
+        acc["llm_ms"] += int((time.perf_counter() - start) * 1000)
+    text = (resp.choices[0].message.content or "") if resp.choices else ""
+    return [fact for fact in _parse_reflection_facts(text.strip(), user_message)
+            if not semantic or fact["key"] != "clue_afu"]
+
+
+def reflect(state: GraphState, *, writer: StreamWriter = lambda _: None) -> dict:
     """从本轮对话里抽值得长期记住的事实，写进记忆库。
 
     事实、版本和待索引任务一起提交。
@@ -576,6 +603,8 @@ def reflect(state: GraphState) -> dict:
     skip_reflect = (state.get("ablation", {}).get("reflection") is False
                     or state.get("commission_result") is not None or state.get("guided_intent") is not None)
     facts = state.get("guided_facts", [])
+    semantic = state.get("ablation", {}).get("investigation") == "semantic"
+    memory_status = "saved" if facts else "skipped"
     # 先垫上 decide/respond 的累计，reflect 自己那份在下面加；不能放进 if，末尾要用
     acc = {"llm_ms": state.get("llm_ms", 0), "llm_tokens": state.get("llm_tokens", 0)}
     if not skip_reflect:
@@ -591,37 +620,19 @@ def reflect(state: GraphState) -> dict:
         dialogue = "玩家:" + state["user_message"] + "\n老陈:" + state.get("npc_reply", "")
         filled_prompt = (REFLECT_PROMPT.replace("{current_promise}", promise_text)
                          .replace("{dialogue}", dialogue))
-        messages = [{"role": "system", "content": filled_prompt}]
-        start = time.perf_counter()
         try:
-            resp = client.chat.completions.create(model=MODEL_NAME, messages=messages)
-        except OpenAIError as exc:
-            logger.warning("反思请求失败，跳过事实抽取（player=%s, round=%s, error=%s）",
-                           state["player_id"], state.get("round_no", 0), type(exc).__name__)
+            facts = extract_reflection(filled_prompt, state["user_message"], semantic, acc)
+        except (OpenAIError, ValueError) as exc:
+            memory_status = defer_reflection(state["player_id"], source_event_id, filled_prompt, semantic, type(exc).__name__)
+            logger.warning("反思未完成（player=%s, round=%s, status=%s, error=%s）",
+                           state["player_id"], state.get("round_no", 0), memory_status, type(exc).__name__)
         else:
-            acc["llm_tokens"] += resp.usage.total_tokens if resp.usage else 0
-            text = (resp.choices[0].message.content or "") if resp.choices else ""
-            try:
-                facts = _parse_reflection_facts(text.strip(), state["user_message"])
-                if state.get("ablation", {}).get("investigation") == "semantic":
-                    facts = [fact for fact in facts if fact["key"] != "clue_afu"]
-            except ValueError as exc:
-                logger.warning("反思结果无效，跳过事实抽取（player=%s, round=%s）：%s",
-                               state["player_id"], state.get("round_no", 0), exc)
-        finally:
-            acc["llm_ms"] += int((time.perf_counter() - start) * 1000)
+            save_facts(state["player_id"], source_event_id, facts)
+            memory_status = "saved" if facts else "no_facts"
 
-        save_facts(state["player_id"], source_event_id, facts)
-
-        # 必须留在 if 里：摘要是反思的一部分，no_reflect 那格要连它一起关
-        summary_input = (state.get("history", "")
-                         + f"\n玩家：{state['user_message']}"
-                         + f"\n老陈：{state.get('npc_reply', '')}")
-        _maybe_summarize(state.get("round_no", 0), state["player_id"], source_event_id,
-                         summary_input, acc)
+        _maybe_summarize(state.get("round_no", 0), state["player_id"], source_event_id, acc)
 
     # 有效线索按回执加信任，其他日常互动沿用关系规则。
-    semantic = state.get("ablation", {}).get("investigation") == "semantic"
     delta, reason = judge_relationship_change(state["user_message"], keyword_clues=not semantic)
     if semantic and any(step["tool"] == "tool_interpret_clues" and step["result"].get("recorded_kinds")
                         for step in state.get("tool_steps", [])):
@@ -649,13 +660,14 @@ def reflect(state: GraphState) -> dict:
         decision=_decision_trace(state),
     )
 
-    return acc
+    writer({"memory_status": memory_status})
+    return {**acc, "memory_status": memory_status}
 
 
 def _decision_trace(state: GraphState) -> dict:
     fields = ("ok", "code", "action_id", "memory_id", "memory_version", "memory_source_event_id",
               "id", "source_event_id", "correction_event_id", "clue_ids", "stage", "holder", "item_key",
-              "letter_status", "retracted_clue_ids", "recorded_kinds", "quote_id", "price", "delivery_day")
+              "letter_status", "retracted_clue_ids", "recorded_kinds", "quote_id", "price", "delivery_day", "receipt_verified")
     steps = [
         {"tool": step["tool"], **{key: step["result"][key] for key in fields if key in step["result"]}}
         for step in state.get("tool_steps", [])
@@ -668,6 +680,7 @@ def _decision_trace(state: GraphState) -> dict:
         "memory_candidates": state.get("memory_evidence", []),
         "steps": steps,
         "outcome": state.get("decision_outcome") or "dialogue",
+        "blocked_claims": state.get("blocked_claims", []),
     }
 
 

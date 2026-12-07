@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.memory.index_worker import drain_index_jobs, repair_index
+from app.memory.reflection_retry import drain_reflection_retries, requeue_failed_reflections
 
 
 def main() -> None:
@@ -22,13 +23,16 @@ def main() -> None:
     load_dotenv(override=True)
     logging.basicConfig(level=logging.INFO)
     repair_index(retry_failed=args.retry_failed)
+    if args.retry_failed:
+        requeue_failed_reflections()
     while True:
         try:
             count = drain_index_jobs()
+            count += drain_reflection_retries()
         except SQLAlchemyError:
             if args.once:
                 raise
-            logging.exception("索引数据库操作失败")
+            logging.exception("记忆任务数据库操作失败")
             count = 0
         if args.once:
             print(f"处理了 {count} 个到期任务")

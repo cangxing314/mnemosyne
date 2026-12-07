@@ -1,4 +1,4 @@
-"""评测跑批器：27 场景 × 5 桶。
+"""评测跑批器：短场景按五个能力桶分组。
 
 每场景三步：初始化沙盒 → 按 messages 对话 → 判定。判定字段二选一：assert_ 是
 确定性断言函数（不花钱），judge 是判据文字、交 scripts/judge.py 判（花钱、有随机性）。
@@ -12,12 +12,19 @@ import statistics
 import sys
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.agent.config import turn_config
+from scripts.report_metadata import code_revision
+
+
+SUITE = "short-scenes"
+SCENARIO_VERSION = 2
+SCORING_VERSION = 1
+VERSIONED_REPORT_DIR = Path("data/reports") / f"{SUITE}-v{SCENARIO_VERSION}"
 
 
 # 断言函数：统一返回 (是否通过, 说明文字)，说明文字进报告的"实际值 vs 期望值"。
@@ -692,7 +699,7 @@ def play_scene(scene: dict, ablation: dict | None = None):
 
 
 # 每场景重复 3 次，报 mean±std。A2 同代码同断言前后两次跑批一次 FAIL 一次 PASS，
-# 单次结果作不了数；x3 是花钱买"这个数字可信"，成本可控（27x3=81 runs）。
+# 单次结果作不了数；x3 是花钱买"这个数字可信"，以当前清单为准。
 REPEAT = 3
 
 BUCKET_NAMES = {
@@ -814,9 +821,10 @@ def summarize(results: list, repeat: int) -> dict:
 
     total_runs = sum(len(r["passes"]) for r in results)
     total_pass = sum(sum(r["passes"]) for r in results)
+    infra_errors = sum(sum(r["errors"]) for r in results)
+    completed_runs = total_runs - infra_errors
 
-    # 延迟样本 = turn_log 里每轮累计耗时，即 decide(+act 回环)+respond+reflect 全部
-    # LLM 调用之和，也就是玩家发消息到收到回复的等待时长（不含查库/建向量的毫秒级操作）。
+    # turn_log 记录 decide、respond 和 reflect 累计的模型调用耗时。
     def flat(key):
         return [x for r in results for x in r.get(key, [])]
 
@@ -832,8 +840,12 @@ def summarize(results: list, repeat: int) -> dict:
     }
     return {
         "repeat": repeat,
+        "planned_runs": len(results) * repeat,
         "total_runs": total_runs,
+        "completed_runs": completed_runs,
+        "infra_errors": infra_errors,
         "total_pass": total_pass,
+        "completed_pass_rate": total_pass / completed_runs if completed_runs else None,
         "overall_rate": total_pass / total_runs if total_runs else 0.0,
         "buckets": bucket_stats,
         "usage": usage_stats,
@@ -890,9 +902,16 @@ def save_json(results: list, stats: dict, path: str, label: str | None = None,
     必须写明这批数字是哪个模型、哪套消融配置跑的：跨模型 sweep 与矩阵各格都不带
     标记就认不出谁是谁，会跟基线认混。
     """
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now().astimezone()
     payload = {
-        "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "date": now.strftime("%Y-%m-%d %H:%M"),
+        "created_at": now.astimezone(timezone.utc).isoformat(),
+        "code": code_revision(),
+        "suite": SUITE,
+        "scenario_version": SCENARIO_VERSION,
+        "scoring_version": SCORING_VERSION,
+        "scenario_ids": [row["id"] for row in results],
         "label": label,
         "judge": None,
         "ablation": turn_config(ablation),
@@ -904,11 +923,12 @@ def save_json(results: list, stats: dict, path: str, label: str | None = None,
         payload["model"] = MODEL_NAME
     except Exception:                           # noqa: BLE001 — 导不了 app 也要能存档
         pass
-    try:
-        from scripts.judge import JUDGE_META
-        payload["judge"] = JUDGE_META
-    except Exception:                       # noqa: BLE001 — 没装判官也能存客观锚结果
-        pass
+    if any(row.get("kind") == "judge" for row in results):
+        try:
+            from scripts.judge import JUDGE_META
+            payload["judge"] = JUDGE_META
+        except Exception:                   # noqa: BLE001 — 保留执行异常的报告
+            pass
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(f"\n原始结果已存：{path}")
@@ -920,10 +940,14 @@ def main(repeat: int = REPEAT, only: str | None = None, out: str | None = None,
 
     单场景崩溃（工具参数异常、网络抖动等）记为 FAIL 后继续，不能让一个场景炸掉整批。
     """
+    if repeat < 1:
+        raise ValueError("重复次数必须至少为 1")
     scenes = SCENES
     if only:
         wanted = {x.strip() for x in only.split(",") if x.strip()}
         scenes = [s for s in SCENES if s["id"] in wanted]
+        if not scenes or wanted - {s["id"] for s in scenes}:
+            raise ValueError(f"无法识别场景列表：{only}")
         print(f"只跑：{sorted(wanted)}（共 {len(scenes)} 个场景）")
 
     results = []
@@ -1028,7 +1052,7 @@ def print_ablation_matrix(payloads: dict) -> None:
     print("（成本为上限估算：全部 token 按输出价 ¥%.1f/M）" % PRICE_OUT_PEAK)
 
 
-def run_grid(repeat: int = REPEAT, out_dir: str = "data/reports/ablation") -> dict:
+def run_grid(repeat: int = REPEAT, out_dir: str | Path = VERSIONED_REPORT_DIR / "ablation") -> dict:
     """逐格跑完消融矩阵，每格独立落盘，最后打表。
 
     一格一个 JSON：出问题时能单格复查，也便于只重跑坏掉的那格。

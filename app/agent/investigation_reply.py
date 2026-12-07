@@ -2,10 +2,13 @@
 
 import re
 
+from app.agent.action_reply import UNCONFIRMED_REPLY
 from app.agent.forge_reply import forge_quote_reply
 from app.world.commission import EVIDENCE_OFFER, REPLIES
 
 ACTION_REPLIES = {
+    "receipt_unconfirmed": UNCONFIRMED_REPLY,
+    "invalid_tool_arguments": "这事还没办。你把想做的事再说清楚点。",
     "remind_to_send": "上回说好替我给孙六送信。你先把信送到，我等他的消息。",
     "ask_for_reply": "信送到了，我记着。孙六若捎了回信，你带回来给我看看。",
     "reply_available": "回信在手了。我先核一眼，再定该往哪儿找。",
@@ -35,18 +38,6 @@ def guided_intent(message: str) -> str | None:
     if text == "孙六的回信在这你瞧一眼":
         return "show_letter"
     return None
-
-
-_HANDOFF_CLAIM = re.compile(
-    r"(?:铜牌|牌子|信物)[^。！？\n]{0,16}(?:递给你|交给你|塞给你|给你了|递过来|交到你|在你(?:包|手)里|到手了)"
-    r"|(?:递|塞|交|给|放)[^。！？\n]{0,12}(?:你手里|你包里|你掌心)"
-)
-
-
-def guard_unconfirmed_handoff(reply: str) -> str:
-    if _HANDOFF_CLAIM.search(reply):
-        return "先把阿福的消息说清楚。我好照着手上这点线索找。"
-    return reply
 
 
 def grounded_reply(state: dict) -> tuple[str, str] | None:
@@ -92,5 +83,5 @@ def grounded_reply(state: dict) -> tuple[str, str] | None:
 
     commission = state.get("commission_result")
     if commission is not None:
-        return REPLIES[commission["code"]], commission["code"]
+        return REPLIES.get(commission["code"], UNCONFIRMED_REPLY), commission["code"]
     return None

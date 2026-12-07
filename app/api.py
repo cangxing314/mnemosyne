@@ -15,16 +15,19 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.agent.action_reply import checked_receipt
 from app.agent.graph import build_graph, new_turn_state
 from app.agent.harness import (BUSY, CANCELLED, OK, QUEUE_TIMEOUT, QueueFull,
                                QueueTimeout, RunRegistry, TurnGate, new_run)
 from app.memory.index_worker import drain_index_jobs, repair_index
-from app.memory.models import Memory, MemoryEvent, MemoryIndex
+from app.memory.models import Memory, MemoryEvent, MemoryIndex, ReflectionRetry
+from app.memory.reflection_retry import drain_reflection_retries
+from app.memory.summary import summary_text
 from app.memory.store import find_active
 from app.world.actions import ActionConflict
 from app.voice import router as voice_router
 from app.world.commission import PENDANT, is_voice_withdrawal, mark_voice_withdrawal, voice_accepts_commission
-from app.world.forge import ForgePreset, confirm_work, forge_view
+from app.world.forge import CONFIRM_ACTION, ForgePreset, confirm_work, forge_view
 from app.world.investigation import (
     apprentice_introduced, clue_view, clues_for, courier_action, is_letter_promise, quest_for,
 )
@@ -47,8 +50,9 @@ async def _work_memory_index():
     while True:
         try:
             count = await asyncio.to_thread(drain_index_jobs, 1)
+            count += await asyncio.to_thread(drain_reflection_retries)
         except SQLAlchemyError:
-            logger.exception("索引数据库操作失败")
+            logger.exception("记忆任务数据库操作失败")
             count = 0
         if not count:
             await asyncio.sleep(2)
@@ -133,6 +137,7 @@ async def chat(req: ChatRequest):
                         config={"callbacks": [run.recorder]},
                     )
                     reply = result.get("npc_reply", "")
+                    run.memory_status = result.get("memory_status")
                     await run_in_threadpool(save_reply, save_id, round_no, run.run_id,
                                             req.message, reply, req.request_id, key)
             except ActionConflict as exc:
@@ -193,7 +198,11 @@ def session_forge_confirm(req: ForgeConfirmRequest):
     if save_id is None:
         raise HTTPException(404, detail={"code": "save_not_found"})
     try:
-        return confirm_work(save_id, f"{req.request_id}:forge", req.quote_id)
+        action_id = f"{req.request_id}:forge"
+        result = confirm_work(save_id, action_id, req.quote_id)
+        result = checked_receipt(save_id, action_id, CONFIRM_ACTION, result)
+        result.pop("receipt_verified", None)
+        return result
     except ActionConflict as exc:
         raise HTTPException(409, detail={"code": "request_conflict", "message": str(exc)}) from exc
 
@@ -260,9 +269,15 @@ def session_memory(session_id: str = Query(min_length=1, max_length=128),
             MemoryEvent.save_id == save_id,
             MemoryEvent.kind.in_(("visit", "delivery", "letter_sent", "letter_received")),
         ).order_by(MemoryEvent.id.desc()).limit(limit)).all()
+        retries = session.scalars(select(ReflectionRetry).join(
+            MemoryEvent, MemoryEvent.id == ReflectionRetry.source_event_id,
+        ).where(MemoryEvent.save_id == save_id).order_by(ReflectionRetry.source_event_id.desc()).limit(limit)).all()
         return {
             "memories": [
-                {"id": memory.id, "key": memory.key, "kind": memory.kind, "text": memory.content_raw,
+                {"id": memory.id, "key": memory.key, "kind": memory.kind,
+                 "text": (summary_text(session, save_id, memory) if memory.kind == "summary" and memory.is_active
+                          else memory.content_raw),
+                 **({"covered_through_round": memory.source_turn + 1} if memory.summary_sources is not None else {}),
                  "version": memory.version, "active": memory.is_active, "superseded_by": memory.superseded_by,
                  "source": {"event_id": source.id, "round_no": source.round_no,
                             "message": source.text, "quote": memory.source_quote} if source else None,
@@ -271,6 +286,8 @@ def session_memory(session_id: str = Query(min_length=1, max_length=128),
             ],
             "events": [{"id": item.id, "kind": item.kind, "text": item.text, "round_no": item.round_no}
                        for item in events],
+            "reflection_retries": [{"event_id": job.source_event_id, "state": job.state, "attempts": job.attempts,
+                                    "last_error": job.last_error} for job in retries],
         }
 
 
@@ -387,7 +404,7 @@ async def _produce_turn(req: ChatRequest, save_id: int, queue: asyncio.Queue, ru
             acceptance = (save_id, req.request_id)
             withdrawal = asyncio.Event()
             voice_acceptances[acceptance] = withdrawal
-            await queue.put(_sse("action_pending", {"message": "我这就把铜牌给你。"}))
+            await queue.put(_sse("action_pending", {"message": "铜牌这事还没办。要改口就说。", "phase": "pending"}))
             try:
                 await asyncio.wait_for(withdrawal.wait(), timeout=5)
             except TimeoutError:
@@ -402,6 +419,8 @@ async def _produce_turn(req: ChatRequest, save_id: int, queue: asyncio.Queue, ru
         ):
             if not isinstance(event, dict):
                 continue
+            if "memory_status" in event:
+                run.memory_status = event["memory_status"]
             if event.get("token"):
                 run.mark_first_token()
                 parts.append(event["token"])

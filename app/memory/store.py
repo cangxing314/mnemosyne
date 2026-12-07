@@ -57,7 +57,7 @@ def _retire(session: Session, memory: Memory) -> None:
 def _replace(session: Session, *, user_id: str, key: str, content_raw: str,
              kind: str = "episodic", importance: int = 5, source_turn: int = 0,
              entities: list[str] | None = None, source_event_id: int | None = None,
-             source_quote: str | None = None) -> Memory:
+             source_quote: str | None = None, summary_sources: list[dict] | None = None) -> Memory:
     records = select(Memory).where(Memory.user_id == user_id, Memory.key == key)
     if source_event_id is not None:
         recorded = session.scalar(records.where(Memory.source_event_id == source_event_id))
@@ -65,24 +65,25 @@ def _replace(session: Session, *, user_id: str, key: str, content_raw: str,
             return recorded
     old = session.scalar(records.order_by(Memory.id.desc()).limit(1))
     if old is not None and old.is_active:
-        if old.content_raw == content_raw and old.kind == kind:
+        if kind != "summary" and old.content_raw == content_raw and old.kind == kind:
             return old
         if source_event_id and old.source_event_id and old.source_event_id > source_event_id:
             return old
     new = Memory(
         user_id=user_id, key=key, content_raw=content_raw, kind=kind, importance=importance,
         source_turn=source_turn, entities=list(entities or []), version=old.version + 1 if old else 1,
-        source_event_id=source_event_id, source_quote=source_quote,
+        source_event_id=source_event_id, source_quote=source_quote, summary_sources=summary_sources,
     )
     session.add(new)
     session.flush()
-    queue_index(session, new.id)
+    if kind != "summary":
+        queue_index(session, new.id)
     if old is not None:
         _retire(session, old)
         old.superseded_by = new.id
         if kind != "summary":
             summary = find_active(session, user_id=user_id, key="summary")
-            if summary is not None:
+            if summary is not None and summary.summary_sources is None:
                 _retire(session, summary)
     return new
 
@@ -110,9 +111,14 @@ def save_facts(save_id: int, source_event_id: int | None, facts: list[dict]) -> 
         event = session.get(MemoryEvent, source_event_id)
         if event is None or event.save_id != save_id or event.kind != "player_turn":
             return
-        for fact in facts:
-            quote = fact.get("source_quote")
-            if fact["kind"] != "summary" and (not quote or quote not in event.text):
-                continue
-            _replace(session, user_id=str(save_id), source_event_id=event.id,
-                     source_turn=event.round_no or 0, **fact)
+        write_source_facts(session, event, facts)
+
+
+def write_source_facts(session: Session, event: MemoryEvent, facts: list[dict]) -> None:
+    """Write facts in the transaction that already holds the save lock."""
+    for fact in facts:
+        quote = fact.get("source_quote")
+        if fact["kind"] != "summary" and (not quote or quote not in event.text):
+            continue
+        _replace(session, user_id=str(event.save_id), source_event_id=event.id,
+                 source_turn=event.round_no or 0, **fact)

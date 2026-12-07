@@ -251,6 +251,44 @@ class InvestigationTests(unittest.TestCase):
         self.assertIn("先把阿福的消息说清楚", reply)
         self.assertEqual(self.investigation("guard")["stage"], 0)
 
+    def test_neutral_stream_never_announces_uncommitted_actions(self):
+        token = "neutral-stream"
+        save_id = open_save(token)
+        before = graph.get_world_state(save_id)
+        fragments = [
+            "“炉火旺着呢。铜牌已经", "递给你了。",
+            "我把那条线索划掉了。", "你的镰刀已经排上了。”",
+        ]
+        with patch.object(api, "graph_stream", api.graph), patch.object(graph, "ChatOpenAI") as model:
+            model.return_value.stream.return_value = [
+                SimpleNamespace(content=fragment, usage_metadata=None) for fragment in fragments
+            ]
+            response = self.http.post("/chat/stream", json={
+                "session_id": token, "request_id": "fire", "message": "炉火真旺",
+            })
+
+        self.assertEqual(response.status_code, 200)
+        events = {}
+        for frame in response.text.strip().split("\n\n"):
+            if frame.startswith("event: "):
+                kind, payload = frame.split("\n", 1)
+                events.setdefault(kind.removeprefix("event: "), []).append(json.loads(payload.removeprefix("data: ")))
+        self.assertNotIn("error", events)
+        self.assertEqual(events["token"][0]["text"], "“炉火旺着呢。")
+        streamed = "".join(event["text"] for event in events["token"])
+        self.assertEqual(streamed, events["reply_done"][0]["reply"])
+        for false_claim in ("递给你", "划掉了", "排上了"):
+            self.assertNotIn(false_claim, streamed)
+        self.assertEqual(self.decision(token, "fire")["blocked_claims"], [
+            "unverified_pendant_transfer", "unverified_clue_change", "unverified_forge_change",
+        ])
+        run = self.http.get(f"/harness/runs/{response.headers['X-Run-Id']}").json()
+        self.assertEqual([node["name"] for node in run["nodes"]],
+                         ["commission", "perceive", "decide", "respond", "reflect"])
+        after = graph.get_world_state(save_id)
+        for key in ("quests", "inventory", "forge"):
+            self.assertEqual(after[key], before[key])
+
     def test_duplicated_rumor_stays_stage_one_and_correction_recomputes_direction(self):
         self.investigation_mode = "keywords"
         self.selection = lambda prompt, message: (

@@ -1,6 +1,6 @@
 """把事实来源固定到可回查的游戏事件。"""
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.memory.models import MemoryEvent
@@ -37,3 +37,18 @@ def record_world_event(session: Session, save_id: int, kind: str,
 
 def record_delivery(session: Session, save_id: int, action_id: str) -> None:
     _event(session, save_id, "delivery", action_id, "老陈已将学徒铜牌交给玩家")
+
+
+def recent_world_events(session: Session, save_id: int, round_no: int) -> list[str]:
+    events = session.scalars(select(MemoryEvent).where(
+        MemoryEvent.save_id == save_id,
+        or_(and_(MemoryEvent.kind == "visit", MemoryEvent.round_no < round_no), MemoryEvent.kind == "delivery"),
+    ).order_by(MemoryEvent.id.desc()).limit(4))
+    rows = []
+    for event in events:
+        when = f"{event.created_at:%Y-%m-%d}"
+        if event.round_no is not None:
+            when += f"（第 {event.round_no + 1} 轮）"
+        text = "玩家此前来过铁匠铺" if event.kind == "visit" else event.text
+        rows.append(f"{when}{text}")
+    return rows

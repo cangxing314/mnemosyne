@@ -111,6 +111,31 @@ class ForgeTests(unittest.TestCase):
         self.assertEqual(finished, self.state(another))
         self.assertEqual(self.state("reserved"), blocked)
 
+    def test_confirm_rejects_a_success_result_without_a_matching_receipt(self):
+        self.demo("shop", "spare")
+        self.speak("shop")
+        before = self.state("shop")
+        quote_id = before["pending_quote"]["quote_id"]
+        bogus = {"ok": True, "code": "forge_confirmed", "action_id": "ghost:forge"}
+        with patch.object(api, "confirm_work", return_value=bogus):
+            self.assertEqual(self.confirm("shop", quote_id, "ghost")["code"], "receipt_unconfirmed")
+        self.assertEqual(self.state("shop"), before)
+
+    def test_invalid_tool_arguments_do_not_create_a_quote(self):
+        self.demo("shop", "spare")
+        before = self.state("shop")
+        call = SimpleNamespace(function=SimpleNamespace(name="tool_quote_forge_order", arguments='{"due_day": -1}'))
+        model_response = SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(tool_calls=[call], content="[]")),
+        ], usage=None)
+        with patch.object(graph.client.chat.completions, "create", return_value=model_response):
+            self.assertIn("这事还没办", self.speak("shop"))
+        trace = self.http.get("/session/decisions", params={
+            "session_id": "shop", "request_id": "request",
+        }).json()[0]
+        self.assertEqual(trace["steps"][0]["code"], "invalid_tool_arguments")
+        self.assertEqual(self.state("shop"), before)
+
     def test_budget_slots_source_and_quote_revalidation(self):
         self.demo("shop", "spare")
         player = open_save("shop")

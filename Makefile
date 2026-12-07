@@ -20,7 +20,7 @@ help:
 	@echo "make init        初始化：建表 + 灌种子 + 索引 lore（幂等，重复跑无害）"
 	@echo "make dev         初始化后起 Web 服务（http://127.0.0.1:8000）"
 	@echo "make cli         命令行版对话（不启网页）"
-	@echo "make eval        全量评测：27 场景 x 3 次"
+	@echo "make eval        现版短评测：29 场景 x 3 次（需要模型密钥）"
 	@echo "make docker-up   容器方式起来（需 Docker Desktop）"
 	@echo "make docker-down 停掉容器（数据留在命名卷里，不会丢）"
 

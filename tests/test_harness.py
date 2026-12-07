@@ -200,13 +200,22 @@ class CallbackWiringTests(unittest.TestCase):
     def test_langgraph_node_callbacks_reach_the_recorder(self):
         from typing import TypedDict
 
+        from langchain_core.tools import tool
         from langgraph.graph import END, START, StateGraph
 
         class State(TypedDict):
             value: int
 
+        @tool
+        def read_world(value: int) -> int:
+            """Read the next test state."""
+            return value + 1
+
         def perceive(state):
-            return {"value": state["value"] + 1}
+            return {"value": read_world.invoke({"value": state["value"]})}
+
+        def route(state):
+            return "perceive" if state["value"] < 2 else "respond"
 
         def respond(state):
             return {}
@@ -215,15 +224,16 @@ class CallbackWiringTests(unittest.TestCase):
         builder.add_node("perceive", perceive)
         builder.add_node("respond", respond)
         builder.add_edge(START, "perceive")
-        builder.add_edge("perceive", "respond")
+        builder.add_conditional_edges("perceive", route, ["perceive", "respond"])
         builder.add_edge("respond", END)
         compiled = builder.compile()
 
         run = RunRecord(session_id="s")
         compiled.invoke({"value": 0}, config={"callbacks": [run.recorder]})
 
-        self.assertEqual([span.name for span in run.nodes], ["perceive", "respond"])
-        self.assertTrue(all(span.ms is not None for span in run.nodes))
+        self.assertEqual([span.name for span in run.nodes], ["perceive", "perceive", "respond"])
+        self.assertEqual([span.name for span in run.tools], ["read_world", "read_world"])
+        self.assertTrue(all(span.ms is not None for span in [*run.nodes, *run.tools]))
 
 
 class RegistryTests(unittest.TestCase):

@@ -149,18 +149,37 @@ class CommissionTests(unittest.TestCase):
         self.apply("offer", TRAVEL)
 
         def fail_delivery_receipt(session, _context, _instances):
-            if any(isinstance(row, ActionReceipt) and row.result["code"] == "delivered"
+            if any(isinstance(row, ActionReceipt) and row.name == ACTION and row.result.get("code") == "delivered"
                    for row in session.new):
                 raise RuntimeError("receipt insert failed")
 
+        compiled = build_graph(use_checkpoint=False)
+        self.enterContext(patch.object(api, "graph_stream", compiled))
+        self.enterContext(patch.object(api, "gate", TurnGate(wait_timeout=2)))
+        self.enterContext(patch.object(api, "runs", RunRegistry(path=None)))
+        client = self.enterContext(TestClient(api.app))
+        payload = {"session_id": "player-a", "request_id": "accept", "message": ACCEPT}
         event.listen(Session, "before_flush", fail_delivery_receipt)
         try:
-            with self.assertRaisesRegex(RuntimeError, "receipt insert failed"):
-                self.apply("accept", ACCEPT)
+            with self.assertLogs("app.api") as errors:
+                failed = client.post("/chat/stream", json=payload)
         finally:
             event.remove(Session, "before_flush", fail_delivery_receipt)
+
+        self.assertIn("receipt insert failed", "\n".join(errors.output))
+        self.assertIn("event: error", failed.text)
+        self.assertNotIn("event: reply_done", failed.text)
+        self.assertNotIn(REPLIES["delivered"], failed.text)
         self.assertEqual(self.snapshot(), (2, "npc"))
-        self.assertEqual(self.apply("accept", ACCEPT)["code"], "delivered")
+        recovered = client.post("/chat/stream", json=payload)
+        self.assertIn(REPLIES["delivered"], recovered.text)
+        self.assertEqual(self.snapshot(), (3, f"player:{self.save_id}"))
+        actions = client.get("/session/actions", params={"session_id": "player-a"}).json()
+        self.assertEqual(sum(row["name"] == ACTION and row["result"]["code"] == "delivered" for row in actions), 1)
+        trace = client.get("/session/decisions", params={
+            "session_id": "player-a", "request_id": "accept",
+        }).json()
+        self.assertTrue(trace[0]["steps"][0]["receipt_verified"])
 
     def test_two_concurrent_requests_deliver_one_pendant(self):
         self.apply("offer", TRAVEL)

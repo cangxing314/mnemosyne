@@ -4,12 +4,9 @@
 
 名字取自记忆女神 Mnemosyne。项目解决的问题：**让 LLM NPC 真正"记得住人"，并且这件事能被量化验证。**
 
-> - **三层记忆 + 反思抽取**：工作记忆 / 长期记忆（向量检索 + 时间衰减 + 重要性加权）/ 摘要层；事实抽取走独立的反思调用，改口自动覆盖旧版本
-> - **27 场景 × 5 桶自动化评测**：记忆 / 多轮一致 / 工具调用 / 目标推进 / 人设，每场景重复 3 次
-> - **消融实验定位关键模块**：5 个配置逐个拨开关，300 runs 锁定"反思抽取"是长期记忆的必要条件（关掉后 A 桶 89% → 50%）
-> - **跨 3 家厂商复跑**：243 runs，总通过率 93.8%–96.3%，差 2.5 个百分点 —— 记忆机制不绑模型
-> - **每轮带 run_id 的运行记录**：节点耗时、失败阶段、排队上限都可查，失败的轮次也留底
-> - **LLM 判官经人校准**：54 条人工盲标，判官与标注完全一致
+> - **记忆与来源**：原话、来访和交付有事件记录。事实带来源和版本，玩家改口后旧版本退出检索。
+> - **工具行动与回执**：铜牌交付、线索撤回和工单确认会改变存档。查看回执可以核对台词与实际结果。
+> - **可复现评测**：现版短评测含 29 个场景。历史消融、跨模型对比和玩法评测分开记录，包含各自的实际样本数。
 >
 > [启动并试玩](#快速开始) ｜ [两条试玩路线](#两条试玩路线) ｜ [玩法对照评测](#玩法对照评测)
 
@@ -21,7 +18,7 @@
 
 ## 与常见方案的区别
 
-- **每轮走完整链路**。老陈的每轮回复要经过「查记忆 → 查世界状态 → 决定调不调工具 → 执行工具 → 组织语言 → 反思写库」六个环节。
+- **同一个 Agent 处理自由对话与规则行动**。自由对话可以查记忆和世界状态、选择工具并根据回执组织台词。明确的委托和引导有专门的规则分支。
 - **跑起来之后是可查的**。每轮一个 `run_id`，节点耗时、失败阶段都能翻；排队有上限，不会把进程堆死。
 - **记忆是会变的**。你改名，旧名字自动失效；你三天不来，记忆按时间衰减降权。这是"人的记忆"，不是"文档检索"。
 - **只做一件事**——一个有记忆的 NPC，做到能被评测。
@@ -32,7 +29,7 @@
 
 ```mermaid
 flowchart TB
-    UI["浏览器前端<br/>立绘 + 对话气泡 + SSE 逐字渲染"]
+    UI["浏览器前端<br/>立绘 + 对话气泡 + SSE 流式渲染"]
 
     subgraph API["FastAPI · app/api.py"]
         EP["/chat · /chat/stream · /history<br/>/session/state · /harness/runs"]
@@ -52,8 +49,8 @@ flowchart TB
     end
 
     subgraph MEM["记忆层"]
-        DB[("PostgreSQL<br/>玩家 / 存档 / 会话 / 物品 / 任务 / 记忆")]
-        VEC[("玩家记忆向量 pgvector<br/>世界观索引 Chroma")]
+        DB[("SQLite 本地 / PostgreSQL Compose<br/>玩家 / 存档 / 会话 / 物品 / 任务 / 记忆")]
+        VEC[("玩家记忆向量 SQLite / pgvector<br/>世界观索引 Chroma")]
     end
 
     subgraph EXT["外部模型"]
@@ -62,7 +59,7 @@ flowchart TB
     end
 
     subgraph EVAL["评测跑批 · scripts/"]
-        RUN["eval_runner<br/>27 场景 × N 次 × 消融矩阵"]
+        RUN["eval_runner<br/>短场景 / 消融矩阵"]
         JUDGE["judge · 客观锚优先"]
         SWEEP["sweep · 跨模型对比"]
     end
@@ -87,10 +84,10 @@ flowchart TB
 三条主线：
 
 - **对话**（`UI → API → LangGraph → 记忆层`）：每轮现查记忆和世界状态，不靠缓存。
-- **记忆写入**（`reflect → 记忆表 + 向量库`）：对话结束后异步抽取事实落库，下轮即可检索到。
+- **记忆写入**：反思把事实和待索引任务写进同一事务。后台生成向量，索引完成前也可以按文字匹配。
 - **评测**（`eval_runner → 状态机 + Judge`）：直接驱动同一套图跑场景，判据能写断言的绝不交模型。
 
-这三条线之外还有一层 **harness**（`app/agent/harness.py`）：它不参与业务判断，只管准入和记录——每轮发一个 `run_id`、记下经过的节点和耗时、把失败分成"台词没出来"和"台词出来了但记忆没写进去"，并给排队定上限。
+这三条线之外还有一层 **harness**（`app/agent/harness.py`）：它不参与业务判断，只管准入和记录——每轮发一个 `run_id`、记下经过的节点和耗时、区分回复阶段和后处理阶段抛出的异常，并给排队定上限。
 
 ---
 
@@ -101,13 +98,13 @@ flowchart TB
 | 层 | 存什么 | 怎么用 |
 |---|---|---|
 | **工作记忆** | 最近 8 条对话原文 | 每轮直接拼进 prompt，治"说完就忘" |
-| **长期记忆** | 从对话里抽取的事实（名字 / 住处 / 喜好 / 承诺 / 线索） | Chroma 向量检索 + 时间衰减 + 重要性加权 |
-| **摘要层** | 每 5 轮把旧摘要和这段对话重压成一段 ≤200 字的备忘 | 同 key 覆盖，滚雪球式压缩长会话 |
+| **长期记忆** | 从对话里抽取的事实（名字 / 住处 / 喜好 / 承诺 / 线索） | SQLite 本地计算距离或 PostgreSQL + pgvector 检索玩家记忆。结合文字匹配、时间衰减和重要性 |
+| **摘要层** | 有反思的第 5、10、15…轮从旧备忘和新对话挑选可核对的原话片段 | 独立装配并记录覆盖轮次。当前事实版本和调查更正决定哪些摘要片段仍可引用。 |
 
 长期记忆的两个关键设计：
 
 - **同 key 覆盖（supersede）**：玩家改口说"我改叫李四"，新记忆写入、旧记忆 `is_active` 置 False 自动沉底。不用删，但检索不到。
-- **反思抽取**：每轮对话结束，另一个 LLM 调用把"值得长期记住的事实"抽成 JSON 写库。这是长期记忆的**必要条件**——消融实验证明关掉它就等于失忆（见下文）。
+- **反思抽取**：符合条件的对话结束后，模型抽取值得保留的事实，校验原话引用再写库。来访和世界行动由各自的业务逻辑记事件。
 
 ### ReAct 回环
 
@@ -117,24 +114,24 @@ START → perceive → decide ──要调工具──▶ act ──结果回灌
 ```
 
 - `perceive` 装配上下文：世界快照 + 玩家记忆 + 本轮相关 lore
-- `decide` 带 6 个工具的说明书，判断"调工具还是直接说话"
+- `decide` 按当前配置取得工具定义。默认提供 10 个工具，模型选择调用工具或直接回复。
 - `act` 执行并回灌结果，回到 `decide` 再判断一轮（防死循环：单轮最多 3 次、同一工具不重复）
-- `respond` 按人设生成台词，**流式逐字推给前端**
+- `respond` 按人设生成台词，**按句校验后流式推给前端**
 - `reflect` 抽取新记忆写库 + 规则引擎调整信任值 + 落运行日志
 
 ### 自我评测闭环
 
-27 个场景分 5 桶，每场景重复 3 次（共 81 runs）：
+当前短评测清单为 `short-scenes` v2，共 29 个场景。默认每场景 3 次，完整试跑计划 87 次。
 
 | 桶 | 数量 | 考什么 | 判法 |
 |---|---|---|---|
 | **A 记忆** | 6 | 跨轮 / 跨会话记忆、改名沉底、负例（不编造、闲聊不记） | Judge + 查库 |
-| **B 多轮一致** | 3 | 称呼、立场、价格在长对话里不漂移 | Judge |
+| **B 多轮一致** | 3 | 短对话里的称呼、立场与价格一致性 | Judge |
 | **C 工具调用** | 5 | 该调的调、不该调的不调、规则引擎确定性 | **查 turn_logs / DB** |
-| **D 目标推进** | 6 | 任务 stage 单向推进、边界不越、NPC 主动给信物 | **查 DB** |
+| **D 目标推进** | 8 | 任务 stage 单向推进、边界不越、NPC 主动给信物 | **查 DB** |
 | **E 人设** | 7 | 现代词红线、反出戏、传闻前缀、分层披露、议价拒绝 | 正则 + Judge |
 
-两类判法刻意混用：能写成断言的（DB 状态、正则）绝不交给 LLM 判——**客观锚优先**。27 个场景里 **17 个是程序断言、10 个交给 Judge**（`qwen-plus`，temperature=0），其中 9 条做过 54 份人工盲标的 Cohen's κ 校准（E7 是后加的，未纳入盲标）。
+当前清单有 **19 个程序断言场景、10 个 Judge 场景**。库存、任务状态和回执用程序断言。部分台词与人设交给 Judge。历史判官校准的适用范围见下文。
 
 ### 运行时 harness
 
@@ -142,8 +139,8 @@ START → perceive → decide ──要调工具──▶ act ──结果回灌
 
 | 要回答的问题 | 做法 |
 |---|---|
-| 经过了哪些节点、各花多久 | 每轮生成 `run_id`，用 LangGraph 的 callbacks 记节点与工具的起止；`respond` 跑完但 `reflect` 挂了，能直接看出断在哪 |
-| 是"没回话"还是"回了没记住" | 结局分 `ok` / `reply_failed` / `save_failed` / `busy` / `queue_timeout`（进程被停时记 `cancelled`），接口和前端按这个提示 |
+| 经过了哪些节点、各花多久 | 每轮生成 `run_id`。回调记录图节点和工具的起止。同一节点实际重入会再记一次，条件路由不计为节点执行。`reflect` 抛出的异常会留在对应阶段 |
+| 异常发生在回复前还是后处理阶段 | 运行结局包括 `ok`、`reply_failed`、`save_failed`、`busy`、`queue_timeout`、`cancelled`。反思异常单列在 `memory_status`，例如 `pending_retry`。台词交付和事实提取分别记录。 |
 | 会不会被并发挤爆 | 同会话串行、全局并发默认 4；同一会话最多 2 轮在飞，等超过 30 秒直接拒 |
 | 失败了要不要重跑 | **不重跑整轮**。模型调用失败由节点内的客户端重试（`MNEMOSYNE_RETRIES`）；整轮重来会让 `act` 给过的物品、`reflect` 调过的信任值再算一次 |
 
@@ -216,6 +213,7 @@ uv pip sync --require-hashes --default-index https://pypi.org/simple "$requireme
 | `MNEMOSYNE_MAX_CONCURRENCY` | 可选 | `4` | 全局同时执行的轮次上限 |
 | `MNEMOSYNE_SESSION_QUEUE` | 可选 | `2` | 同一会话最多几轮在飞（含排队） |
 | `MNEMOSYNE_QUEUE_TIMEOUT` | 可选 | `30` | 等排队的最长秒数，超时回 503 |
+| `MNEMOSYNE_CONTEXT_BUDGET` | 可选 | `3200` | 上下文估算 token 预算；超出时按优先级丢可选段，`0` 关闭 |
 | `MNEMOSYNE_RUNS_KEPT` | 可选 | `200` | 进程内保留多少轮运行记录 |
 | `MNEMOSYNE_RUN_LOG` | 可选 | `data/runs.jsonl` | 运行记录追加文件；置空则只留内存 |
 | `MNEMOSYNE_HARNESS_API` | 可选 | `1` | 设为 `0` 关闭 `/harness/runs` 接口 |
@@ -232,7 +230,8 @@ uv pip sync --require-hashes --default-index https://pypi.org/simple "$requireme
 | 用途 | 命令 |
 |---|---|
 | 命令行里直接跟老陈聊 | `.venv/Scripts/python.exe main.py` |
-| 跑全量评测（27 场景 × 3 次） | `.venv/Scripts/python.exe scripts/eval_runner.py` |
+| 跑现版全量短评测（29 场景 × 3 次） | `.venv/Scripts/python.exe scripts/eval_runner.py` |
+| 真模型 8 轮冒烟（会产生少量调用费） | `.venv/Scripts/python.exe scripts/real_smoke.py` |
 | 换别家模型当大脑 | 设 `MNEMOSYNE_MODEL` / `MNEMOSYNE_BASE_URL` / `MNEMOSYNE_API_KEY` 后重启 |
 | 容器方式跑 | `docker compose up -d --build` |
 | 看最近几轮运行记录 | `curl -s "http://127.0.0.1:8000/harness/runs?limit=5"` |
@@ -246,7 +245,14 @@ uv pip sync --require-hashes --default-index https://pypi.org/simple "$requireme
 
 ## 评测结果
 
-> 评测有固有随机性（同一份代码重跑，场景级通过率波动约 ±2–4 个百分点），一律看多次重复的比例，不看单次。
+| 数据 | 实际样本或试跑计划 | 证据和适用范围 |
+|---|---:|---|
+| 现版短评测 `short-scenes` v2 | 29 场景，默认计划 87 次 | [当前场景定义](scripts/eval_runner.py)。现版消融计划 330 次，三模型复跑计划 261 次。下方成绩来自历史报告。 |
+| 历史消融 | 20 场景 × 5 配置 × 3 次，共 300 次 | 本地原始报告 `data/reports/ablation/`。 |
+| 历史跨模型对比 | 27 场景 × 3 模型 × 3 次，共 243 次 | 本地原始报告 `data/reports/sweep/`。 |
+| 玩法对照 | 9 场景 × 3 配置 × 2 次，共 54 次 | [公开玩法样例与汇总](assets/gameplay-evidence.json)。历史样本按评分 v2 重新计分。 |
+
+历史原始报告保存在运行过评测的本机。仓库提供场景、运行命令、评分代码及公开的玩法样例。模型对话有随机性，复跑报告应保留自己的模型、实际分母和执行异常。
 
 ### 消融实验：定位长期记忆的关键环节
 
@@ -261,22 +267,13 @@ uv pip sync --require-hashes --default-index https://pypi.org/simple "$requireme
 | **`naive`（关整套记忆）** | **50%** | 100% | 100% | 100% | 51/60 = 85.0% |
 | **合计** | — | — | — | — | **274/300 = 91.3%** |
 
-> **`no_reflect` 与 `naive` 数字完全相同**：关掉反思之后记忆库里就是空的——没有反思抽取，对话内容根本不落库；而 `naive` 是直接不要记忆表。两者的可观测行为因此完全重合（都在 A2/A4/A6 上 0/3）。
->
-> 这也说明**反思抽取是记忆写入的唯一入口**：其他开关（时间衰减、重要性加权）只影响"怎么取"，只有反思决定"有没有"。
+历史 A 桶中，`full` 通过 16/18，`no_reflect` 与 `naive` 各通过 9/18。该版实验关掉反思后，依赖抽取的事实失去了写入来源。`no_decay` 与 `no_importance` 各通过 15/18，这批小样本无法判断两个因子是否带来稳定收益。
 
-三条结论：
+历史判官校准使用 54 条样本，最终标签中 50 条通过、4 条失败，部分样本在开发期间调整判据后离线重判。最终一致性仅描述这一批标签。
 
-1. **B / C / D 三桶在五个格里全是 100%**——四个开关只影响记忆，没有污染工具调用和目标推进。
-2. **分数差异 100% 集中在 A 桶，且只在"关反思"的两格断崖**：89% → 50%，掉 39 个百分点。三个真正考长期记忆的场景（跨会话、需重启）在关掉反思后**全部归零**，失败原因不是"检索没捞到"，是库里**从来没有过**——反思关掉 = 对话不落库 = 重启后老陈对你零认识。
-   → **反思抽取是长期记忆的必要条件。**
-3. 时间衰减 / 重要性两个因子在当前记忆规模下**测不出影响**（都只差 1–2 个 run）。
+### 历史跨模型对比
 
-判官可信度：54 条人工盲标，判官与标注完全一致（样本量偏小，κ 值仅供参考）。
-
-### 跨模型对比：记忆机制不绑厂商
-
-同一套 27 场景 × 3 次，换 **3 家厂商**的模型复跑（共 243 runs，**0 个执行异常**），判官固定为第三方的 `qwen-plus`：
+历史 27 场景每个模型重复 3 次，共 243 次有效试跑，Judge 为 `qwen-plus`。GLM 初跑发生接口异常，正式报告由有效初跑和补跑合并，失败批次记录另存。
 
 | 模型 | 厂商 | 总通过 | A 记忆 | B 多轮一致 | C 工具调用 | D 目标推进 | E 人设 |
 |---|---|---|---|---|---|---|---|
@@ -284,9 +281,31 @@ uv pip sync --require-hashes --default-index https://pypi.org/simple "$requireme
 | `glm-5.2` | 智谱 | **96.3%** | 88.9% | 100% | 100% | 100% | 95.2% |
 | `kimi-k2.7-code` | 月之暗面 | **93.8%** | 94.4% | 100% | 100% | 77.8% | 100% |
 
-- **三家总通过率差 2.5 个百分点** → 记忆机制是架构层的能力，不依赖某家模型特性。
-- **B 桶和 C 桶三家逐 run 完全一致（9/9、15/15，一处差异都没有）** → 工具调用与多轮一致性来自工程侧（工具 schema、状态机、prompt 约束），不是模型侧。
-- **差异方向相反**：kimi 记忆最好但任务推进最差，deepseek 正好相反。**没有一家全桶领先** → 评测有区分度。
+在这批样本里，三家总体通过率为 93.8%–96.3%，B、C 桶逐次结果一致。A、D 桶有差异，现有结果只描述这套场景和这三组模型。
+
+### 检索评估：30 条记忆 / 60 条 query
+
+`scripts/retrieval_eval.py` 用固定标注集算 Recall@1 / Recall@5 / MRR。默认离线用字符 n-gram 验证排序链路；`--provider dashscope` 用生产 embedding，得到可引用的数字：
+
+| 配置 | R@1 | R@5 | MRR |
+|---|---:|---:|---:|
+| 纯向量 | 66.7% | 100% | 0.818 |
+| 三因子（180 天 + ±0.5%/点） | 66.7% | 100% | 0.818 |
+| 词法兜底（扫 200 条） | 40.0% | 58.3% | 0.492 |
+
+这 60 条 query 是对 20 个事实的改写，另含 10 个共享词的干扰项。早期 15 条标注上，旧公式（7 天半衰期 + importance/10）只有 26.7% / 53.3% / 0.389；改成 180 天半衰期、重要性只做 ±0.5%/点后追平纯向量。词法兜底原来只扫最近 15 条，老事实回不来，扩到 200 条后 R@5 从 0 到 58.3%。样本仍是单一 embedding 模型，不是 benchmark。
+
+### 上下文预算
+
+`build_context` 拆成带优先级的 `Section`，按估算 token 裁剪；默认预算 3200，设 `MNEMOSYNE_CONTEXT_BUDGET=0` 关闭。`scripts/context_budget_eval.py` 用 40 轮样例测量：
+
+| 预算 | 估算 token | 保留段 | 丢弃 |
+|---:|---:|---:|---|
+| 0 / 3200 / 6000 | 2575 | 10 | 0 |
+| 2000 | 1440 | 6 | lore、记忆编号、任务线索、工单 |
+| 1200 | 1159 | 5 | 上述 + 来访记录 |
+
+裁剪顺序固定：先丢 lore、记忆编号、线索、工单，再丢来访，最后才截断必留段。系统 prompt 与玩家本轮输入不计入这个预算。
 
 ---
 
@@ -294,7 +313,7 @@ uv pip sync --require-hashes --default-index https://pypi.org/simple "$requireme
 
 ### 一个未通过的场景：记忆粒度
 
-**A6「记忆粒度」三家都没通过**（deepseek 0/3、glm 1/3、kimi 2/3），而且**失败原因同源**：老陈能叫出玩家名字（说明记忆写入和检索都是通的），却会主动否认"昨天见过你"——同一段回复里自相矛盾。
+历史 A6「记忆粒度」各模型通过次数为 deepseek 0/3、glm 1/3、kimi 2/3。一种失败表现是老陈能叫出玩家名字，同时否认此前在铺子里见过对方。
 
 实测对话原文（`deepseek-flash` 的 run 2，逐字未改）：
 
@@ -313,11 +332,7 @@ uv pip sync --require-hashes --default-index https://pypi.org/simple "$requireme
       "你记岔了吧。我就记得你叫张三，别的没说过。"
 ```
 
-**同一句话里，既记得"你叫张三"，又断言"你没进过我这铺子"。** 名字记对了（长期记忆的写入和检索是通的），但"来过"这件事没记——他只能从"我不记得有这事"倒推出"那就是没来过"。
-
-根因是**架构缺口，不是模型差，也不是 prompt 能补的**：记忆库里只有"玩家叫张三"这条**事实**，没有"张三昨天来过"这条**事件**。
-
-→ v2 的改进方向：**让反思层把"来访事件"也抽成记忆**。三家模型同题同错，指向的是架构层面的缺口。
+这次回答召回了名字，对来访的判断仍有误。现版已记录来访和交付事件。下一步要分别验证事实召回、事件召回和对话判断，特别是跨会话后能否引用正确来源。
 
 ### 还有两处待改进
 
@@ -335,19 +350,19 @@ mnemosyne/
 │   │   ├── graph.py         # 状态图：五节点 + ReAct 回环（核心）
 │   │   ├── harness.py       # 运行 harness：run_id / 节点耗时 / 排队闸门 / 失败分类
 │   │   ├── prompts.py       # 人设 prompt 三段式 + 反思/摘要 prompt
-│   │   ├── tools.py         # 6 个工具（查世界/查 lore/查记忆/给物品/推进任务/调信任）
+│   │   ├── tools.py         # 默认 10 个工具，覆盖检索、调查、交付与工单等
 │   │   ├── rules.py         # 规则引擎：玩家行为 → 信任值变化（确定性，可复现）
 │   │   └── trace.py         # 运行日志落库（评测的"眼睛"，只记录不改业务）
 │   ├── memory/
 │   │   ├── models.py        # 记忆表（key / kind / is_active / importance）
 │   │   ├── store.py         # supersede：同 key 覆盖，旧版沉底
-│   │   └── vectorstore.py   # Chroma 向量检索（记忆 + lore）
+│   │   └── vectorstore.py   # 玩家记忆检索（SQLite/pgvector）与 Chroma 世界观检索
 │   ├── world/               # 世界状态：玩家 / 物品 / 任务 / 关系 / 种子数据
 │   ├── persona/lore.py      # 28 条世界观设定
 │   └── api.py               # FastAPI：对话、会话状态、运行记录
 ├── scripts/
 │   ├── bootstrap.py         # 初始化 + 起服务（幂等）
-│   ├── eval_runner.py       # 评测跑批：27 场景 × N 次 × 消融矩阵
+│   ├── eval_runner.py       # 短场景与消融评测
 │   ├── judge.py             # LLM Judge（客观锚优先，主观才交模型）
 │   ├── sweep.py             # 跨模型对比
 │   ├── kappa_sample.py      # 抽样生成人工盲标表
@@ -374,7 +389,7 @@ mnemosyne/
 |---|---|
 | Agent 编排 | LangGraph（五节点状态机 + 条件边 + ReAct 回环） |
 | 存档 | PostgreSQL + SQLAlchemy + Alembic，本地可用 SQLite |
-| 记忆检索 | PostgreSQL + pgvector（玩家记忆），Chroma（世界观） |
+| 记忆检索 | 玩家记忆用 SQLite 本地检索或 PostgreSQL + pgvector。Chroma 用于世界观。 |
 | Web | FastAPI + SSE 流式 |
 | 大脑模型 | 默认 `deepseek-flash`，可用环境变量换任意 OpenAI 兼容端点 |
 | 评测 | 自建跑批器 + LLM Judge + Cohen's κ 校准 |
@@ -406,6 +421,8 @@ v1 的 `data/world.db` 用于历史回放。v1 的浏览器与玩家映射只存
 
 `POST /chat` 和 `POST /chat/stream` 接受 `request_id`。重试时沿用原标识及原消息；改成另一条消息时使用新标识。可以通过 `GET /session/actions?session_id=…` 查看该存档最近 20 条动作回执。
 
+铜牌交付、调查工具和工单确认会回读同一存档下本次请求的动作回执，再返回关键结果。`GET /session/decisions?session_id=…&request_id=…` 中的 `receipt_verified` 表示工具结果已和存档回执核对。自由回复按句检查，常见的未确认交付、撤回和排期表述会在流向界面与语音前被替换，原因记在 `blocked_claims`。这层检查覆盖固定的动作表述。
+
 ```powershell
 .\.venv\Scripts\python.exe scripts/eval_runner.py --only D6v2 --repeat 1 --out data/reports/d6-v2.json
 ```
@@ -419,7 +436,9 @@ D6v2 从阶段 2 开始，查两轮台词、铜牌持有人、任务阶段和回
 Compose 用 PostgreSQL 的 pgvector 保存玩家记忆向量，由 `memory-index` 服务领取并处理任务。本地 `scripts/bootstrap.py --serve` 会启动后台任务。向量暂不可用时，老陈仍可按原文匹配，查到已保存的生效记忆。任务会退避重试，超出上限后可手动重排。连接自备 PostgreSQL 时，实例需要安装 pgvector 扩展，迁移会在数据库内启用它。
 
 - `POST /session/followup` 接收已有的 `session_id`，返回同一存档的新对话标识。新对话从空白聊天开始，仍可召回同一玩家的长期记忆。
-- `GET /session/memory?session_id=…` 查看新旧版本、原话、来访及交付事件和当前索引状态。
+- `GET /session/memory?session_id=…` 查看新旧版本、原话、来访及交付事件、索引状态和反思重试记录。
+- 反思请求或 JSON 解析失败时，按原始玩家事件保存重试任务。后台从同一事件恢复抽取，避免重跑整轮或用迟到结果覆盖更新的事实。
+- 摘要有独立的来源和覆盖轮次。旧存档里没有可核对来源的备忘仍留在数据库，后续摘要从玩家原话重建。检索同时有向量结果和待索引记录时，会为已匹配的向量结果保留位置。
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/memory_index_worker.py --once --retry-failed
@@ -470,7 +489,7 @@ Compose 用 PostgreSQL 的 pgvector 保存玩家记忆向量，由 `memory-index
 
 九个固定场景包括目击改写、亲历与转述混合、跨会话撤回、旧线索指代不清、库存差异和工单预算。每次试跑建独立的 SQLite 沙盒。关键词和模型共用实际的报价、确认和线索写入规则。两个模型组使用同一模型和提示，「当前对话」组只读取本段对话的说法，「跨会话」组还能读取同一存档的旧线索和长期事实。
 
-这次使用 `deepseek-flash`，每组九个场景、每场景两次，共 54 次试跑。
+历史批次使用 `deepseek-flash`，每组九个场景、每场景两次，共 54 次试跑。下表采用对原批次重新计分后的评分 v2。
 
 | 配置 | 场景通过 | 跨会话撤回 | 错写回合 | 误报价回合 | 对话 P95 |
 |---|---:|---:|---:|---:|---:|
@@ -483,7 +502,7 @@ Compose 用 PostgreSQL 的 pgvector 保存玩家记忆向量，由 `memory-index
 在项目目录用 PowerShell 运行。全量命令默认每组重复两次，模型组使用当前项目配置的服务。纯关键词跑法可离线检查样本和评分。
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts/gameplay_eval.py --out data/reports/gameplay-eval.json
+.\.venv\Scripts\python.exe scripts/gameplay_eval.py --out data/reports/gameplay-v1/latest.json
 .\.venv\Scripts\python.exe scripts/gameplay_eval.py --profiles keywords --repeat 1 --out data/reports/gameplay-keywords.json
 ~~~
 
@@ -494,7 +513,7 @@ Compose 用 PostgreSQL 的 pgvector 保存玩家记忆向量，由 `memory-index
 网页、CLI 和默认评测共用一套轮次配置。老陈先按本轮输入检索该玩家最多 5 条生效记忆，综合语义相似度、时间衰减和重要性排序。向量暂不可用时，在最近的生效记忆中按文字匹配。新评测报告记录本次实际使用的配置，每次场景运行从独立的种子世界和空白玩家索引开始。
 
 ```bash
-# 全量：27 场景 × 3 次（REPEAT=3），结果落 data/reports/baseline_<日期>_<时分>.json
+# 现版全量计划 87 次（29 场景 × 3 次），输出 data/reports/baseline_*.json
 .venv/Scripts/python.exe scripts/eval_runner.py
 
 # 只跑指定场景（抽查用）
@@ -503,24 +522,62 @@ Compose 用 PostgreSQL 的 pgvector 保存玩家记忆向量，由 `memory-index
 # 复查历史面查策略，输出到独立报告
 .venv/Scripts/python.exe scripts/eval_runner.py --ablation direct --out data/reports/direct.json
 
-# 消融矩阵：5 个配置逐个拨开关，沿用已有结果时支持续跑
+# 消融矩阵：现版计划 330 次。输出到 data/reports/short-scenes-v2/ablation，可续跑
 .venv/Scripts/python.exe scripts/_grid_run.py
 
 # 跨模型对比（需要 DASHSCOPE_API_KEY 当网关）
 #   MODELS 默认就是本文档那三家（deepseek-flash / glm-5.2 / kimi-k2.7-code）
-.venv/Scripts/python.exe scripts/sweep.py --ping-only            # 先只验连通，不花钱
-.venv/Scripts/python.exe scripts/sweep.py                        # 三家各 81 runs
+.venv/Scripts/python.exe scripts/sweep.py --ping-only            # 先调用模型检查连通性
+.venv/Scripts/python.exe scripts/sweep.py                        # 现版三种模型各计划 87 次
 .venv/Scripts/python.exe scripts/sweep.py --only glm-5.2         # 只跑指定的
 .venv/Scripts/python.exe scripts/sweep.py --summary-only         # 只重写汇总表，不花钱
 ```
 
-> **跑 sweep 前先看 `scripts/sweep.py` 顶部的 `MODELS` 清单**：不传 `--only` 会跑清单里的**全部**模型。清单**已对齐本文档的三家对比**（改清单必须同一轮改报告，否则别人复现不出这些数字）。
->
-> sweep 默认**跳过已有报告**，重跑加 `--force`。单模型约 20–40 分钟（视模型速度），三家合计约 1.5 小时。
+Sweep 默认跳过当前场景版本目录里已有的模型报告，`--force` 重跑，`--repeat 1` 可降低试跑次数。新报告记录 Git 提交、工作区状态、场景与评分版本、实际完成判定的分母及执行异常。短评测的历史总通过率按全部试跑计算，新报告也单列完成判定的通过率。
+
+生成 Markdown 摘要时可以传入明确的 JSON 路径。省略路径会按报告记录的时间选择最新的 `baseline_*.json`。
+
+```bash
+.venv/Scripts/python.exe scripts/make_report.py
+```
+
+### 长会话离线基线
+
+这组评测有三条固定剧本，每条 22 轮。它分别核对早期摘要与改口、跨会话线索撤回与索引排序、过时报价与工单重试。第 8 轮模拟仅清空上下文窗口，第 11 轮通过接口另开对话，第 12 轮后结束第一个进程并在第二个进程读取同一 SQLite 存档。
+
+模型回复、工具提案和 embedding 用确定性夹具。存档、状态图、流式接口、工具执行和回执走实际应用代码。报告逐轮保存期望、实测、台词、节点与工具的耗时以及相关回执。通过率描述这些离线断言的结果。
+
+```powershell
+.\.venv\Scripts\python.exe -B scripts/long_session_eval.py --out data/reports/long-session-v2/latest.json
+```
+
+命令要求所有断言通过。三条剧本合计 57 条断言；当前离线基线 57/57（脚本化 provider，不是模型能力评测）。v2 增加了真实来访记录和反思任务跨进程恢复的检查。以前的 v1 基线在本地单独留存，适合按断言编号对照。
+
+### 真模型冒烟（小样本，不是 benchmark）
+
+`scripts/real_smoke.py` 用 8 轮单会话检查摘要、事实和动作守卫；`scripts/real_long_eval.py` 用 3 会话 × 12 轮检查来访/改名/承诺/事件召回、摘要 active、同句矛盾和 TTFT。最近一次 `deepseek-flash`：来访 3/3、改名 3/3、承诺 3/3、事件 3/3、摘要 3/3、矛盾 0；TTFT P50 2.9s / P95 6.1s，总耗时 P50 4.6s / P95 8.7s。仍是 3 个会话的小样本，只用于发现回归，不是模型能力评测。
+
+C 会话最初把"旧匕首先暂停"误抽成 promise，覆盖了"带铁料"承诺；加入承诺原话校验后复跑 6/6。这个失败案例保留在报告和测试里。
+
+```powershell
+.\.venv\Scripts\python.exe -B scripts\real_smoke.py
+.\.venv\Scripts\python.exe -B scripts\real_long_eval.py
+```
+
+### 检索与上下文预算
+
+```powershell
+# 离线排序链路（不调 API）
+.\.venv\Scripts\python.exe -B scripts\retrieval_eval.py
+# 真实 embedding 的 R@1/R@5/MRR（需要 DASHSCOPE_API_KEY）
+.\.venv\Scripts\python.exe -B scripts\retrieval_eval.py --provider dashscope
+# 40 轮上下文在不同预算下的裁剪
+.\.venv\Scripts\python.exe -B scripts\context_budget_eval.py
+```
 
 ### 单元测试（不花钱、不调模型）
 
-接口、流式时序、反思解析、运行 harness 和前端脚本都有离线用例，模型和网络全部 mock 掉：
+接口、流式时序、反思解析、动作守卫、运行 harness 和前端脚本都有离线用例，模型和网络全部 mock 掉：
 
 ```bash
 .venv/Scripts/python.exe -m unittest discover -s tests
@@ -533,15 +590,15 @@ node --test tests/test_frontend.cjs                     # Node 20+
 .venv/Scripts/python.exe scripts/test_memory.py   # 全部通过打印 10/10 PASS
 ```
 
-> 以上都不占模型额度（`test_10` 会过一次 embedding，成本可忽略）。27 个评测场景属于集成测试，要走真模型，见上面两条命令。
+> GitHub Actions 使用锁定的依赖运行 `unittest`、Node 测试、长会话离线基线、检索离线指标、上下文预算报告和关键词玩法复现。这些都不需要模型密钥。`scripts/test_memory.py` 的第 10 项可能调用 embedding，当前短场景和模型组完整评测也会请求云服务。
 
 ### 跑一次多少钱
 
-按**成本上限**口径（全部 token 按输出价最高档估）：
+下表是旧批次的估算记录（当时把所有 token 按输出价高档估），用于回顾开销量级。
 
 | 跑什么 | 规模 | 约需 token | 成本上限 |
 |---|---|---|---|
-| 全量评测（单模型） | 81 runs | ≈ 88 万 | **≈ ¥7** |
+| 历史全量评测（单模型） | 81 runs | ≈ 88 万 | **≈ ¥7** |
 | 消融矩阵（5 格） | 300 runs | ≈ 340 万 | **≈ ¥27** |
 | 跨模型对比（三家） | 243 runs | ≈ 264 万 | **≈ ¥21** |
 
@@ -549,7 +606,7 @@ node --test tests/test_frontend.cjs                     # Node 20+
 >
 > 降低成本：`--repeat 1` 试跑，或用 `--only` 指定场景。
 
-评测结果落在 `data/reports/`（已被 `.gitignore` 忽略——每次跑都会重新生成，不入库）。
+完整评测结果落在本地 `data/reports/`。短评测的历史矩阵与 sweep 目录保留，现版矩阵和 sweep 使用 `data/reports/short-scenes-v2/`。
 
 ---
 

@@ -1,7 +1,7 @@
 [project]
 name = "mnemosyne"
 version = "0.1.0"
-description = "NPC Agent with long-term memory and self-evaluation (LangGraph + SQLite + Chroma)"
+description = "NPC agent with persistent memory, world-state actions, and reproducible evaluation"
 authors = [
     { name = "cangxing314", email = "293744671+cangxing314@users.noreply.github.com" }
 ]

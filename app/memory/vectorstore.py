@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime
+from functools import lru_cache
 import logging
 import os
 import re
@@ -21,17 +22,22 @@ load_dotenv(override=True)
 logger = logging.getLogger(__name__)
 
 
-def get_embedding(text: str) -> list[float]:
-    """一句话 → 1024 维向量。"""
-    api_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
-    if not api_key:
-        raise ValueError("DASHSCOPE_API_KEY 未配置")
-    client = OpenAI(
+@lru_cache(maxsize=2)
+def _embedding_client(api_key: str) -> OpenAI:
+    return OpenAI(
         base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
         api_key=api_key,
         timeout=15,
         max_retries=1,
     )
+
+
+def get_embedding(text: str) -> list[float]:
+    """一句话 → 1024 维向量。"""
+    api_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("DASHSCOPE_API_KEY 未配置")
+    client = _embedding_client(api_key)
     resp = client.embeddings.create(
         model="text-embedding-v3",
         input=text,
@@ -71,7 +77,7 @@ def _lexical_score(query: set[str], memory: Memory) -> int:
 def _vector_matches(engine, user_id: str, vector: list[float], limit: int):
     ready = (
         select(Memory, MemoryIndex.embedding).join(MemoryIndex)
-        .where(Memory.user_id == user_id, Memory.is_active.is_(True), MemoryIndex.state == "ready")
+        .where(Memory.user_id == user_id, Memory.is_active.is_(True), Memory.kind != "summary", MemoryIndex.state == "ready")
     )
     with Session(engine) as session:
         if engine.dialect.name == "postgresql":
@@ -91,7 +97,7 @@ def retrieve(query: str, user_id: str, k: int = 5,
              embed: Callable[[str], list[float]] | None = None) -> list[Memory]:
     """先限定当前玩家及生效版本，再排序，未索引的相关事实也可当场召回。"""
     engine = get_engine()
-    active = select(Memory).where(Memory.user_id == user_id, Memory.is_active.is_(True))
+    active = select(Memory).where(Memory.user_id == user_id, Memory.is_active.is_(True), Memory.kind != "summary")
     with Session(engine) as session:
         unindexed = list(session.scalars(
             active.outerjoin(MemoryIndex).where(
@@ -99,7 +105,7 @@ def retrieve(query: str, user_id: str, k: int = 5,
             ).order_by(Memory.id.desc()).limit(k * 3)
         ))
         has_ready = session.scalar(select(Memory.id).join(MemoryIndex).where(
-            Memory.user_id == user_id, Memory.is_active.is_(True), MemoryIndex.state == "ready",
+            Memory.user_id == user_id, Memory.is_active.is_(True), Memory.kind != "summary", MemoryIndex.state == "ready",
         ).limit(1)) is not None
 
     matches = []
@@ -114,19 +120,25 @@ def retrieve(query: str, user_id: str, k: int = 5,
     terms = _terms(query)
     if not matches:
         with Session(engine) as session:
-            recent = list(session.scalars(active.order_by(Memory.id.desc()).limit(k * 3)))
+            # 词法兜底要扫全部生效记忆；只取最近 k*3 会让老事实永远回不来。
+            recent = list(session.scalars(active.order_by(Memory.id.desc()).limit(200)))
         return sorted(recent, key=lambda memory: _lexical_score(terms, memory), reverse=True)[:k]
 
     def score(match) -> float:
         memory, distance = match
         age_hours = max(0, (datetime.now() - memory.created_at).total_seconds() / 3600)
-        decay = 0.5 ** (age_hours / 168) if time_decay else 1.0
-        weight = memory.importance / 10 if importance else 1.0
-        return decay * weight / (1 + distance * distance)
+        # 180 天半衰期；7 天太短，会把“暴雪那天”这种十天前的事实压没。
+        decay = 0.5 ** (age_hours / (24 * 180)) if time_decay else 1.0
+        # 重要性只做轻微加权，避免 3/10 和 9/10 把相似度直接放大三倍。
+        boost = 1.0 + 0.005 * (memory.importance - 5) if importance else 1.0
+        return decay * boost / (1 + distance * distance)
 
     pending_matches = [memory for memory in unindexed if _lexical_score(terms, memory) > 0]
     pending_matches.sort(key=lambda memory: _lexical_score(terms, memory), reverse=True)
-    return (pending_matches + [memory for memory, _ in sorted(matches, key=score, reverse=True)])[:k]
+    ready = [memory for memory, _ in sorted(matches, key=score, reverse=True)]
+    # 留一个未索引候选的位置，同时保留至少一个已经匹配到的向量候选。
+    pending_budget = min(len(pending_matches), max(k - 1, 0), max(1, k - len(ready)))
+    return pending_matches[:pending_budget] + ready[:k - pending_budget]
 
 
 def get_lore_collection():

@@ -66,6 +66,7 @@ class Memory(Base):
     source_turn: Mapped[int] = mapped_column(Integer, default=0)
     source_event_id: Mapped[int | None] = mapped_column(ForeignKey("memory_events.id", name="fk_memories_source_event"))
     source_quote: Mapped[str | None] = mapped_column(Text)
+    summary_sources: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     version: Mapped[int] = mapped_column(Integer, default=1)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -87,3 +88,19 @@ class MemoryIndex(Base):
     embedding: Mapped[list[float] | None] = mapped_column(
         JSON(none_as_null=True).with_variant(Vector1024(), "postgresql"), nullable=True,
     )
+
+
+class ReflectionRetry(Base):
+    """Failed extraction can be replayed against the original player event."""
+
+    __tablename__ = "reflection_retries"
+    __table_args__ = (Index("ix_reflection_retries_due", "state", "available_at"),)
+
+    source_event_id: Mapped[int] = mapped_column(ForeignKey("memory_events.id"), primary_key=True)
+    prompt: Mapped[str] = mapped_column(Text)
+    semantic_investigation: Mapped[bool] = mapped_column(Boolean)
+    state: Mapped[str] = mapped_column(String(16))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    available_at: Mapped[datetime] = mapped_column(DateTime)
+    lease_token: Mapped[str | None] = mapped_column(String(32))
+    last_error: Mapped[str | None] = mapped_column(String(128))

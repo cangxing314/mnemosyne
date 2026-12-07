@@ -38,7 +38,9 @@ def get_world_state(player_id: int, *, evidence_conversation: str | None = None,
 
         quest = session.execute(select(Quest).where(Quest.save_id == player_id))
         que = quest.scalars().all()
-        clues = clues_for(session, player_id)
+        all_clues = clues_for(session, player_id, include_retracted=True)
+        retracted_clue_ids = [clue.id for clue in all_clues if clue.correction_event_id is not None]
+        clues = [clue for clue in all_clues if clue.correction_event_id is None]
         if evidence_conversation is not None:
             visible = set(session.scalars(select(MemoryEvent.id).join(
                 ChatTurn, (ChatTurn.save_id == MemoryEvent.save_id) & (ChatTurn.request_id == MemoryEvent.request_key),
@@ -63,6 +65,7 @@ def get_world_state(player_id: int, *, evidence_conversation: str | None = None,
             for i in inv
         ],
         "evidence": evidence,
+        "retracted_clue_ids": retracted_clue_ids,
         "forge": forge,
         "quests": [
             {

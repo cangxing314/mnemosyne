@@ -80,6 +80,7 @@ class RunRecord:
     finished_at: float | None = None
     status: str = RUNNING
     queue_ms: int | None = None
+    memory_status: str | None = None
     error: str | None = None
     reply: str = ""
     first_token_ms: int | None = None
@@ -149,6 +150,7 @@ class RunRecord:
                 "first_token_ms": self.first_token_ms,
                 "reply_ms": self.reply_ms,
                 "save_ms": self.save_ms,
+                "memory_status": self.memory_status,
                 "reply_chars": len(self.reply),
                 "error": self.error,
             }
@@ -166,10 +168,12 @@ class RunRecorder(BaseCallbackHandler):
         self._lock = threading.Lock()
 
     def on_chain_start(self, serialized, inputs, *, run_id=None, parent_run_id=None,
-                       metadata=None, **kwargs) -> None:
-        node = (metadata or {}).get("langgraph_node")
-        if not node:
-            return                      # 图本身和外层包装不算节点
+                       metadata=None, tags=None, **kwargs) -> None:
+        metadata = metadata or {}
+        node = metadata.get("langgraph_node")
+        # 条件路由继承 node 元信息，但本身不是图节点执行。
+        if not node or ("langgraph_step" in metadata and not any(tag.startswith("graph:step:") for tag in (tags or ()))):
+            return
         with self._lock:
             span = Span(str(node), time.perf_counter())
             self._spans[str(run_id)] = span

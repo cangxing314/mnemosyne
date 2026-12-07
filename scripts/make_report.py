@@ -7,17 +7,31 @@
 import argparse
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
-def latest_json() -> Path:
-    """找 data/reports 里最新的 baseline_*.json。"""
-    files = sorted(Path("data/reports").glob("baseline_*.json"))
-    if not files:
-        raise SystemExit("data/reports 下没有 baseline_*.json——先跑 scripts/eval_runner.py")
-    return files[-1]
+def latest_json(directory: Path = Path("data/reports")) -> Path:
+    """按报告时间选择有效基线，旧文件缺少时间时使用修改时间。"""
+    candidates = []
+    for path in directory.glob("baseline_*.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            stat = path.stat()
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict) or not isinstance(payload.get("scenes"), list) or "total_runs" not in payload:
+            continue
+        try:
+            timestamp = datetime.fromisoformat(payload.get("created_at") or payload.get("date")).timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            timestamp = stat.st_mtime
+        candidates.append((timestamp, stat.st_mtime_ns, path))
+    if not candidates:
+        raise SystemExit(f"{directory} 下没有可读取的 baseline_*.json，请先执行 scripts/eval_runner.py")
+    return max(candidates)[2]
 
 
 def rate_cell(rec: dict) -> str:
@@ -53,11 +67,22 @@ def compare_section(cur: dict, base: dict) -> list:
         warns.append(f"判官不同：`{bj.get('model')}` vs `{cj.get('model')}`")
     if base.get("repeat") != cur.get("repeat"):
         warns.append(f"重复次数不同：{base.get('repeat')} vs {cur.get('repeat')}")
-    if warns:
-        add("> ⚠️ **两批数字不可直接比**：")
-        for w in warns:
-            add(f"> - {w}")
+    incompatible = []
+    if set(scene_index(base)) != set(scene_index(cur)):
+        incompatible.append("场景集合不同")
+    for field, label in (("scenario_version", "场景版本"), ("scoring_version", "评分版本")):
+        if base.get(field) != cur.get(field):
+            incompatible.append(f"{label}不同或缺失：{base.get(field)} vs {cur.get(field)}")
+    if warns or incompatible:
+        add("> 两批评测的条件有差异。")
+        for warning in warns + incompatible:
+            add(f"> - {warning}")
         add("")
+    if incompatible:
+        for name, payload in (("对比批", base), ("本批", cur)):
+            add(f"- {name} {payload['total_pass']}/{payload['total_runs']} = {payload['overall_rate']:.1%}")
+        add("")
+        return out
 
     b_t, b_n = base["total_pass"], base["total_runs"]
     c_t, c_n = cur["total_pass"], cur["total_runs"]
@@ -124,14 +149,22 @@ def render(payload: dict, compare: dict | None = None) -> str:
         add(f"- 被评模型：`{payload['model']}`{note}")
     add(f"- 每场景重复次数：**{payload['repeat']}**（单次结果不可作数）")
     add(f"- 跑批用例：**{len(payload['scenes'])} 场景 / {payload['total_runs']} runs**")
+    if payload.get("suite"):
+        code = payload.get("code") or {}
+        dirty = {True: "有未提交改动", False: "干净"}.get(code.get("worktree_dirty"), "未知")
+        add(f"- 代码：`{code.get('commit') or '未知'}`（工作区：{dirty}）")
+        add(f"- 场景集：`{payload['suite']}` v{payload['scenario_version']} / 评分 v{payload['scoring_version']}")
+        add(f"- 本批分母：计划 {payload['planned_runs']}，完成判定 {payload['completed_runs']}，执行异常 {payload['infra_errors']}")
+        if payload.get("completed_pass_rate") is not None:
+            add(f"- 已完成判定中的通过率：{payload['total_pass']}/{payload['completed_runs']} = "
+                f"{payload['completed_pass_rate']:.1%}")
     if judge:
-        add(f"- 裁判模型：{judge['vendor']} `{judge['model']}`（temperature={judge['temperature']}）"
-            "——与被评模型不同厂商，避免「自己评自己」的偏好偏差")
+        add(f"- 裁判模型：{judge['vendor']} `{judge['model']}`（temperature={judge['temperature']}）")
     add("")
 
     add("## 二、总览")
     add("")
-    add(f"**总体通过率：{payload['total_pass']}/{payload['total_runs']} = {overall:.1%}**")
+    add(f"**按全部试跑计的通过率：{payload['total_pass']}/{payload['total_runs']} = {overall:.1%}**")
     add("")
     add("| 桶 | 含义 | 场景数 | 通过率 mean±std |")
     add("|---|---|---|---|")

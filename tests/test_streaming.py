@@ -274,6 +274,17 @@ class RespondEventsTests(unittest.TestCase):
                 graph.respond({**state, **decision, "user_message": "铜牌怎么样了？"})
             model.assert_called_once()
 
+    def test_tool_markup_with_punctuation_stays_out_of_the_reply_stream(self):
+        events = []
+        chunks = ["炉火旺着。<tool_call>隐藏参数。", "</tool_call>别伸手。"]
+        with patch.object(graph, "build_context", return_value=""), \
+                patch.object(graph, "get_stream_writer", return_value=events.append), \
+                patch.object(graph, "ChatOpenAI") as model:
+            model.return_value.stream.return_value = [SimpleNamespace(content=part) for part in chunks]
+            result = graph.respond({"user_message": "你好"})
+        self.assertEqual(events, [{"token": "炉火旺着。"}, {"reply_done": "炉火旺着。别伸手。"}])
+        self.assertEqual(result["npc_reply"], "炉火旺着。别伸手。")
+
     def test_respond_emits_completed_reply_with_usage(self):
         events = []
         chunks = [SimpleNamespace(content="听见了。", usage_metadata={"total_tokens": 2})]

@@ -5,7 +5,7 @@ env 不生效）；判官固定 qwen-plus 不动，顺带满足"裁判与被评�
 --ablation full，全模型同口径。
 
 用法：--only <模型> 只跑指定模型，--summary-only 只按已有报告重写汇总表，不传跑全部。
-产物：data/reports/sweep/<slug>.json 与 _summary.md、_sweep.log（后台跑批看进度用）。
+产物：当前场景版本目录下的 sweep/<slug>.json、_summary.md 和 _sweep.log。
 """
 import argparse
 import json
@@ -20,6 +20,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from dotenv import load_dotenv
+from scripts.eval_runner import REPEAT, SCENES, VERSIONED_REPORT_DIR
 
 load_dotenv(override=True)
 
@@ -52,7 +53,7 @@ VENDOR = {
     "kimi-k2.7-code": "月之暗面",
 }
 
-OUT_DIR = PROJECT_ROOT / "data" / "reports" / "sweep"
+OUT_DIR = PROJECT_ROOT / VERSIONED_REPORT_DIR / "sweep"
 LOG_PATH = OUT_DIR / "_sweep.log"
 
 # 单个模型的跑批超时必须给足：eval_runner 只在全部场景跑完时才写 JSON，中途被杀
@@ -152,7 +153,7 @@ def smoke(model_id: str, base_url: str, key_env: str) -> tuple:
     return (ok, "%s（%.0f 秒）" % (msg, time.time() - t0)) if ok else (False, msg)
 
 
-def run_one(label: str, model_id: str, base_url: str, key_env: str, force: bool) -> dict:
+def run_one(label: str, model_id: str, base_url: str, key_env: str, force: bool, repeat: int = REPEAT) -> dict:
     """跑一个模型，返回 {label, status, out, returncode, seconds}。"""
     out_path = OUT_DIR / ("%s.json" % slug_of(label))
     started = time.time()
@@ -175,10 +176,10 @@ def run_one(label: str, model_id: str, base_url: str, key_env: str, force: bool)
         return {"label": label, "status": "smoke_failed", "out": None,
                 "returncode": None, "seconds": time.time() - started}
 
-    log("%s -> 开跑 27 场景…" % label)
+    log(f"{label} -> 开跑 {len(SCENES)} 场景，每场景 {repeat} 次…")
 
     cmd = [sys.executable, "scripts/eval_runner.py",
-           "--ablation", "full",
+           "--ablation", "full", "--repeat", str(repeat),
            "--label", label,
            "--out", str(out_path)]
     try:
@@ -212,7 +213,7 @@ def read_report(path: str) -> dict:
 
 
 def summarize(runs: list = None) -> str:
-    """把 data/reports/sweep/ 下所有已完成的报告汇总成一张对比表。
+    """把当前场景版本下已完成的报告汇总成一张对比表。
 
     扫目录而不是只看本次传入的 runs：sweep 支持 --only 分批跑，只看 runs 会漏掉
     之前批次跑完的模型。runs 只用来补"失败/超时/跳过"这类没产出文件的格子。
@@ -326,8 +327,10 @@ def main() -> None:
     parser.add_argument("--ping-only", action="store_true", help="只验连通，不跑评测")
     parser.add_argument("--summary-only", action="store_true",
                         help="不跑评测，只按目录里已有报告重写 _summary.md（补跑/分批跑后用）")
-    parser.add_argument("--repeat", type=int, default=None, help="透传给 eval_runner 的重复次数")
+    parser.add_argument("--repeat", type=int, default=REPEAT, help="透传给 eval_runner 的重复次数")
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat 必须至少为 1")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -357,7 +360,7 @@ def main() -> None:
             runs.append({"label": label, "status": "ok" if ok else "ping_failed",
                          "out": None, "returncode": None, "seconds": 0.0})
             continue
-        runs.append(run_one(label, mid, base, key_env, args.force))
+        runs.append(run_one(label, mid, base, key_env, args.force, args.repeat))
 
     if not args.ping_only:
         summary = summarize(runs)
